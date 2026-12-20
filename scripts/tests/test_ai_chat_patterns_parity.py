@@ -16,6 +16,9 @@ SAMPLES_FILE = ROOT / "wow-server-sp-admin" / "tests" / "data" / "ai_chat_sample
 
 
 def _module():
+    # ai_chat_status imports app.services.ai_chat_usage (stdlib only; app/ has empty __init__s)
+    if str(ROOT / "wow-server-sp-admin") not in sys.path:
+        sys.path.insert(0, str(ROOT / "wow-server-sp-admin"))
     spec = importlib.util.spec_from_file_location("ai_chat_status_under_test", AI_CHAT_PY)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module  # dataclasses resolve annotations through sys.modules

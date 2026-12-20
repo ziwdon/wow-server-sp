@@ -1,7 +1,6 @@
 <div class="stat-card ai-chat-card">
-  <div class="stat-label">AI Chat</div>
-  <div class="stat-value ai-chat-value ai-chat-{{ card.tone }}">{{ card.value }}</div>
-  {% if card.sub %}<div class="stat-sub">{{ card.sub }}</div>{% endif %}
+  <div class="stat-label ai-chat-head"><span>AI Chat</span><span class="ai-chat-badge ai-chat-badge-{{ card.badge_tone }}">{{ card.badge }}</span></div>
+  <div class="stat-value ai-chat-cost" title="{{ card.cost_title }}"><span class="ai-chat-num">{{ card.cost }}</span> <span class="ai-chat-est">this month · est.</span></div>
+  <div class="stat-sub ai-chat-line{% if card.line_tone %} ai-chat-line-{{ card.line_tone }}{% endif %}"{% if card.line_title %} title="{{ card.line_title }}"{% endif %}>{{ card.line }}</div>
   {% if card.note %}<div class="stat-sub">{{ card.note }}</div>{% endif %}
-  {% if card.hint %}<div class="stat-sub">{{ card.hint }}</div>{% endif %}
 </div>

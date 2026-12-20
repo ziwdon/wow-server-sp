@@ -521,17 +521,27 @@ async def api_backups(request: Request) -> HTMLResponse:
 
 @app.get("/api/ai-chat/card", response_class=HTMLResponse)
 async def api_ai_chat_card(request: Request) -> HTMLResponse:
-    """The dashboard's read-only AI chat card (spec 6.5): reason, count, HTTP status, times only."""
+    """The dashboard's read-only AI chat card: status badge, this month's cost estimate, update time."""
     monitor = getattr(app.state, "ai_chat_monitor", None) or ai_chat_svc.get_monitor()
-    try:
-        status = await asyncio.to_thread(monitor.refresh)
-    except Exception:  # noqa: BLE001 - the card shows "Status unknown" instead
-        log.exception("could not build the AI chat card")
-        status = None
+
+    def gather():
+        try:
+            status = monitor.refresh()
+        except Exception:  # noqa: BLE001 - the card shows UNKNOWN instead
+            log.exception("could not build the AI chat card")
+            status = None
+        try:
+            usage = monitor.ledger.view()
+        except Exception:  # noqa: BLE001 - the card shows no estimate instead
+            log.exception("could not read the AI chat usage estimate")
+            usage = None
+        return status, usage
+
+    status, usage = await asyncio.to_thread(gather)
     return templates.TemplateResponse(
         request,
         "partials/ai_chat_card.html",
-        {"card": ai_chat_svc.card_view(status)},
+        {"card": ai_chat_svc.card_view(status, usage)},
     )
 
 
