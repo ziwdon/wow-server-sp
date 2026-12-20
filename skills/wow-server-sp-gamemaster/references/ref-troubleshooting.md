@@ -141,7 +141,7 @@ docker exec -i ac-database mysql -uroot -p"$DOCKER_DB_ROOT_PASSWORD" \
   -e "DELETE FROM acore_world.graveyard_zone WHERE (ID=1448 AND GhostZone=2037) OR (ID=922 AND GhostZone=3455);"
 ```
 
-**Durability caveat.** A direct `INSERT` persists across restarts (the world DB is not wiped on boot — DBUpdater only applies *pending* update files), but a **full world re-import** (fresh install / wipe) loses it. To make it permanent, add the idempotent SQL to the install pipeline. Pre-existing `Errors.log` lines clear on the next worldserver restart (the `Server`/`Errors` appenders open in mode `w`); the fix stops *new* ones immediately after `reload graveyard_zone`.
+**Durability.** A direct `INSERT` persists across restarts (the world DB is not wiped on boot — DBUpdater only applies *pending* update files). A **fresh install** gets both rows automatically: installer Phase 1 copies `scripts/sql/custom/db_world/zz_local_graveyard_zone_links.sql` into `data/sql/custom/db_world/`, and the database import applies it once (idempotent: a zone that already has a link is left alone). On a stack installed before that, or after a manual world wipe without the installer, run the `INSERT` above. Pre-existing `Errors.log` lines clear on the next worldserver restart (the `Server`/`Errors` appenders open in mode `w`); the fix stops *new* ones immediately after `reload graveyard_zone`.
 
 ### SMART_ACTION_TALK "non-existent Text id" errors in Errors.log (talker resolves to a pet/summon)
 
