@@ -145,3 +145,13 @@ def test_validate_restored_overlay_rejects_malformed_extra_and_unapproved_conten
         path,
         entries_by_env={"AC_AUCTION_HOUSE_BOT_GUIDS": AHBOT_GUIDS_ENTRY},
     )
+
+
+def test_admin_compose_caps_the_admin_containers_docker_log():
+    """Same json-file cap as every AC service (10 x 100 MB)."""
+    import yaml
+    from pathlib import Path
+
+    compose = yaml.safe_load((Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text())
+    assert compose["services"]["azerothcore-admin"]["logging"] == {
+        "driver": "json-file", "options": {"max-size": "100m", "max-file": "10"}}

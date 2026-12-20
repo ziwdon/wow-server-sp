@@ -13,6 +13,12 @@ services:
         HOST_UID: "${HOST_UID:-1000}"
         HOST_GID: "${HOST_GID:-1000}"
     restart: unless-stopped
+    # Docker log cap, as on every AC service: json-file, 10 x 100 MB.
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
     # The non-root admin user (UID=HOST_UID) needs membership in a group
     # whose GID matches the host's docker group so it can read/write the
     # bind-mounted /var/run/docker.sock. The installer resolves the host's

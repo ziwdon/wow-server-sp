@@ -425,7 +425,6 @@ else
         '      AC_PLAYERBOTS_UPDATES_ENABLE_DATABASES: "1"'
         '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE: "0"'
         '      AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER: "1"'
-        '      AC_PLAYERBOTS_ENABLE_PERIODIC_ONLINE_OFFLINE: "1"'
         '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IS_FRIEND: "1"'
         '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD: "0"'
         '      AC_PLAYERBOTS_DATABASE_SYNCH_THREADS: "2"'
@@ -634,7 +633,6 @@ managed_vars=(
     AC_PLAYERBOTS_MAX_RANDOM_BOTS
     AC_PLAYERBOTS_BOT_ACTIVE_ALONE
     AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER
-    AC_PLAYERBOTS_ENABLE_PERIODIC_ONLINE_OFFLINE
     AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IS_FRIEND
     AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD
     AC_PLAYERBOTS_DATABASE_SYNCH_THREADS
@@ -1007,15 +1005,31 @@ fi
 
 # ============================================================================
 # Check 25 — current boot: no 'Missing property', no stale-mmap errors
-# ac-worldserver logs through Docker's json-file driver with no size limit, so
-# after days of uptime `docker logs --since` can be gigabytes. Stream it once
-# through grep and keep only the two relevant line kinds — never capture the
-# whole log in a variable. (-a: a stray non-UTF-8 byte must not turn grep's
-# output into "Binary file matches".)
+# Read from logs/Server.log: the worldserver truncates it at every start, so it
+# holds exactly the current boot, and both lines reach it (Missing property:
+# LOG_WARN server.loading -> Console Server; built with generator: LOG_ERROR
+# maps -> root logger). docker logs is capped at 10 x 100 MB (json-file) and
+# rotation drops a long-running boot's start, so it is only the fallback for a
+# Server.log that is missing or older than this container start. Either source
+# is streamed once through grep, never captured whole. (-a: a stray non-UTF-8
+# byte must not turn grep's output into "Binary file matches".)
 # ============================================================================
 ws_started_at="$(docker inspect -f '{{.State.StartedAt}}' ac-worldserver 2>/dev/null || true)"
 if [ -n "$ws_started_at" ]; then
-    boot_hits="$(grep -aE 'Missing property|built with generator' < <(docker logs --since "$ws_started_at" ac-worldserver 2>&1) || true)"
+    server_log="${STACK_DIR}/logs/Server.log"
+    ws_started_epoch="$(date -d "$ws_started_at" +%s 2>/dev/null || true)"
+    server_log_epoch="$(stat -c %Y "$server_log" 2>/dev/null || true)"
+    if [[ "$ws_started_epoch" =~ ^[0-9]+$ ]] && [[ "$server_log_epoch" =~ ^[0-9]+$ ]] \
+        && [ "$server_log_epoch" -ge "$ws_started_epoch" ]; then
+        boot_hits="$(grep -aE 'Missing property|built with generator' < "$server_log" || true)"
+    else
+        if [ ! -f "$server_log" ]; then
+            info "Server.log missing; Check 25 read docker logs since ${ws_started_at} instead (rotation may have dropped the boot lines)"
+        else
+            info "Server.log not from this boot (older than the container start ${ws_started_at}); Check 25 read docker logs instead (rotation may have dropped the boot lines)"
+        fi
+        boot_hits="$(grep -aE 'Missing property|built with generator' < <(docker logs --since "$ws_started_at" ac-worldserver 2>&1) || true)"
+    fi
     n_missing="$(grep -c 'Missing property' <<<"$boot_hits" || true)"
     if [ "${n_missing:-0}" -eq 0 ]; then
         ok "no 'Missing property' config warnings this boot"
@@ -1042,6 +1056,28 @@ if [ -n "${CLIENT_DATA_VERSION:-}" ]; then
         fail "client data is ${cd_ver:-unknown}, pinned ${CLIENT_DATA_VERSION}"
     fi
 fi
+
+# ============================================================================
+# Check 27 — Docker log cap on the running AC containers
+# docker-compose.override.yml gives every AC service json-file logging capped
+# at 10 x 100 MB (installer Phase 2.5; the upgrade cutover adds it to an older
+# override). A container created before that change keeps its unbounded log
+# until it is recreated (`docker compose up -d`). An --adopt install keeps its
+# old override: add the logging blocks by hand. A stopped container is skipped
+# (Check 1 reports it); its setting is read again once it runs.
+# ============================================================================
+for c in ac-worldserver ac-authserver ac-database; do
+    if [ "$(docker inspect --format='{{.State.Status}}' "$c" 2>/dev/null || echo missing)" != running ]; then
+        info "Docker log cap of $c not checked (not running)"
+        continue
+    fi
+    log_cfg="$(docker inspect -f '{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}' "$c" 2>/dev/null || echo unknown)"
+    if [ "$log_cfg" = "json-file 100m 10" ]; then
+        ok "$c logs are capped (json-file, 10 x 100m)"
+    else
+        fail "$c log config is '${log_cfg}', expected 'json-file 100m 10' (add the logging block to docker-compose.override.yml, then recreate: docker compose up -d $c)"
+    fi
+done
 
 echo ""
 echo "TOTAL: $TOTAL checks"

@@ -162,6 +162,74 @@ def test_phase_2_6_fails_unless_worldserver_restart_is_no():
     assert 'if [ "$ws_restart" != "no" ]; then' in phase
 
 
+LOG_CAP_SERVICES = ("ac-database", "ac-worldserver", "ac-authserver", "ac-db-import")
+
+
+def test_override_heredoc_caps_docker_logs_on_the_four_services():
+    yaml = pytest.importorskip("yaml")
+    heredoc = _override_heredoc()
+    services = yaml.safe_load(heredoc)["services"]
+    for name in LOG_CAP_SERVICES:
+        assert services[name]["logging"] == {
+            "driver": "json-file", "options": {"max-size": "100m", "max-file": "10"}}, name
+    assert services["ac-database"]["stop_grace_period"] == "120s"
+    for line in ("    logging:", "      driver: json-file", '        max-size: "100m"', '        max-file: "10"'):
+        assert heredoc.splitlines().count(line) == 4, line
+    phase = INSTALL[INSTALL.index("# PHASE 2.5"):INSTALL.index("# PHASE 2.6")]
+    assert 'grep -cFx "$expected" docker-compose.override.yml)" -ne 4' in phase
+    assert "grep -qFx '    stop_grace_period: 120s' docker-compose.override.yml" in phase
+
+
+def _phase_2_6_log_cap_probe() -> str:
+    phase = INSTALL[INSTALL.index("# PHASE 2.6"):INSTALL.index("# PHASE 3 ")]
+    lines = [line for line in phase.splitlines() if line.lstrip().startswith('log_cap="$(awk')]
+    assert len(lines) == 1, "Phase 2.6 must read each service's effective logging once"
+    return lines[0].strip()
+
+
+def test_phase_2_6_checks_the_log_cap_of_the_four_services():
+    phase = INSTALL[INSTALL.index("# PHASE 2.6"):INSTALL.index("# PHASE 3 ")]
+    assert "for svc in " + " ".join(LOG_CAP_SERVICES) + "; do" in phase
+    assert 'if [ "$log_cap" != "json-file 100m 10" ]; then' in phase
+
+
+EFFECTIVE_LOGGING = (
+    "services:\n  ac-database:\n    image: x\n    logging:\n      driver: json-file\n      options:\n"
+    "        max-file: \"10\"\n        max-size: 100m\n    restart: unless-stopped\n"
+    "  ac-worldserver:\n    logging:\n      driver: json-file\n      options:\n"
+    "        max-file: '10'\n        max-size: 200m\n"
+    "  ac-authserver:\n    image: y\n"
+    "  ac-db-import:\n    logging:\n      driver: local\n  ac-zzz:\n    logging:\n      driver: json-file\n"
+)
+
+
+@pytest.mark.parametrize(("svc", "expected"), [
+    ("ac-database", "json-file 100m 10"),
+    ("ac-worldserver", "json-file 200m 10"),
+    ("ac-authserver", "  "),
+    ("ac-db-import", "local  "),
+])
+def test_phase_2_6_reads_each_services_own_effective_log_cap(tmp_path, svc, expected):
+    import subprocess
+
+    config = tmp_path / "effective.yml"
+    config.write_text(EFFECTIVE_LOGGING)
+    script = f'COMPOSE_EFFECTIVE={config}\nsvc={svc}\n{_phase_2_6_log_cap_probe()}\nprintf "%s" "$log_cap"\n'
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+    assert result.stdout == expected
+
+
+def test_phase_2_6_rendered_config_is_removed_on_every_exit_path():
+    """The render inlines .env values (and later env_file secrets)."""
+    on_exit = re.search(r"^on_exit\(\) \{\n(.*?)^\}", INSTALL, re.S | re.M).group(1)
+    clean_exit = re.search(r"^clean_exit\(\) \{\n(.*?)^\}", INSTALL, re.S | re.M).group(1)
+    assert "remove_compose_effective" in on_exit and "remove_compose_effective" in clean_exit
+    assert clean_exit.index("remove_compose_effective") < clean_exit.index("trap - EXIT")
+    assert INSTALL.index('COMPOSE_EFFECTIVE=""') < INSTALL.index("trap on_exit EXIT")
+    phase = INSTALL[INSTALL.index("# PHASE 2.6"):INSTALL.index("# PHASE 3 ")]
+    assert "Inspect $COMPOSE_EFFECTIVE" not in phase
+
+
 def test_installer_tells_the_owner_the_world_server_does_not_start_at_boot():
     final = INSTALL[INSTALL.index("# Finalisation"):]
     assert "The world server does not start at boot" in final

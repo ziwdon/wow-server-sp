@@ -45,7 +45,11 @@ def _fake_commands(tmp_path: Path) -> tuple[Path, Path]:
 printf 'docker %s\\n' "$*" >> "$VERIFY_CALL_LOG"
 case "$1" in
   inspect)
-    case "$*" in *Health*) printf '%s\\n' healthy ;; *) printf '%s\\n' running ;; esac ;;
+    case "$*" in
+      *Health*) printf '%s\\n' healthy ;;
+      *LogConfig*) printf '%s\\n' "${FAKE_LOG_CONFIG:-json-file 100m 10}" ;;
+      *) printf '%s\\n' "${FAKE_ADMIN_STATUS:-running}" ;;
+    esac ;;
   exec) [ "${FAKE_DOCKER_EXEC_FAIL:-0}" = 0 ] || exit 1 ;;
 esac
 """)
@@ -433,3 +437,29 @@ def test_verify_script_cloud_step_runs_before_the_ac_delegate():
 
     assert script.index("# 8b.") < script.index("# 9. AC stack still functional")
     assert "$STACK_DIR/data/cloud" in script
+
+
+def test_executable_verifier_checks_the_admin_containers_docker_log_cap(tmp_path):
+    script, admin_stack, ac_stack = _fake_admin_layout(tmp_path)
+    bind, log = _fake_commands(tmp_path)
+
+    result = _run_admin_verifier(script, admin_stack, ac_stack, bind, log)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "[OK]   azerothcore-admin logs are capped (json-file, 10 x 100m)" in result.stdout
+    assert '{{index .HostConfig.LogConfig.Config "max-size"}}' in log.read_text()
+
+    result = _run_admin_verifier(script, admin_stack, ac_stack, bind, log,
+                                 FAKE_LOG_CONFIG="json-file <no value> <no value>")
+    assert result.returncode == 1
+    assert ("[FAIL] azerothcore-admin log config is 'json-file <no value> <no value>', "
+            "expected 'json-file 100m 10'") in result.stdout
+
+
+def test_executable_verifier_skips_the_log_cap_of_a_stopped_admin_container(tmp_path):
+    script, admin_stack, ac_stack = _fake_admin_layout(tmp_path)
+    bind, log = _fake_commands(tmp_path)
+
+    result = _run_admin_verifier(script, admin_stack, ac_stack, bind, log,
+                                 FAKE_ADMIN_STATUS="exited", FAKE_LOG_CONFIG="local")
+    assert "azerothcore-admin container status: exited" in result.stdout
+    assert "log config" not in result.stdout and "logs are capped" not in result.stdout

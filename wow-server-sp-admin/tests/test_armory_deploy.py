@@ -231,6 +231,7 @@ case "$1" in
   inspect)
     case "$*" in
       *Health*) printf '%s\\n' "${FAKE_ADMIN_HEALTH:-healthy}" ;;
+      *LogConfig*) printf '%s\\n' "json-file 100m 10" ;;
       *) printf '%s\\n' "${FAKE_ADMIN_STATUS:-running}" ;;
     esac ;;
   exec)

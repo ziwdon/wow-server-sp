@@ -1,13 +1,13 @@
 diff --git a/src/Script/Playerbots.cpp b/src/Script/Playerbots.cpp
-index 57dfce3f..75327163 100644
+index 0b000094..fe04c615 100644
 --- a/src/Script/Playerbots.cpp
 +++ b/src/Script/Playerbots.cpp
-@@ -140,9 +140,21 @@ public:
-         PLAYERHOOK_CAN_PLAYER_USE_GUILD_CHAT,
+@@ -142,9 +142,21 @@ public:
          PLAYERHOOK_CAN_PLAYER_USE_CHANNEL_CHAT,
          PLAYERHOOK_ON_GIVE_EXP,
--        PLAYERHOOK_ON_BEFORE_TELEPORT
-+        PLAYERHOOK_ON_BEFORE_TELEPORT,
+         PLAYERHOOK_ON_BEFORE_TELEPORT,
+-        PLAYERHOOK_ON_MAP_CHANGED
++        PLAYERHOOK_ON_MAP_CHANGED,
 +        PLAYERHOOK_CAN_MARK_ACCOUNT_OFFLINE
      }) {}
  

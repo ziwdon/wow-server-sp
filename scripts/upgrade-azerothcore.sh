@@ -160,6 +160,18 @@ container_status() {
     docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null || echo missing
 }
 
+# server_log_is_current STARTED_AT — the live Server.log was written by the boot
+# that started at STARTED_AT (it is truncated at every world-server start).
+server_log_is_current() {
+    local started_epoch mtime
+    [ -f "$STACK_DIR/logs/Server.log" ] || return 1
+    started_epoch="$(date -d "$1" +%s 2>/dev/null)" || return 1
+    mtime="$(stat -c %Y "$STACK_DIR/logs/Server.log" 2>/dev/null)" || return 1
+    # Strictly later: an old session's last write in the same second as the
+    # new start must not count (the current boot writes minutes later).
+    [ "$started_epoch" -gt 0 ] && [ "$mtime" -gt "$started_epoch" ]
+}
+
 # wait_world_initialized CONTAINER TIMEOUT — only trusts the current boot.
 wait_world_initialized() {
     local name="$1" timeout="$2" started deadline status
@@ -176,6 +188,13 @@ wait_world_initialized() {
         # Process substitution, not a pipe: with pipefail, grep -q closing the
         # pipe early makes `docker logs` die of SIGPIPE (141) on a long log.
         if grep -q "World Initialized" < <(docker logs --since "$started" "$name" 2>&1); then
+            return 0
+        fi
+        # The Docker log is capped (10 x 100 MB): on a busy realm the boot line
+        # rotates out within a day. The live world server's Server.log is
+        # truncated at every start, so one written since StartedAt is this boot's.
+        if [ "$name" = ac-worldserver ] && server_log_is_current "$started" \
+                && grep -q "World Initialized" < "$STACK_DIR/logs/Server.log"; then
             return 0
         fi
         [ "$(date +%s)" -lt "$deadline" ] || break
@@ -489,17 +508,53 @@ module_conf_matches_dist_except_guids() {
 }
 
 # module_diff_is_only_managed_patches MODULE_DIR — tracked changes are allowed
-# only when they are exactly this repository's applied local patches.
+# only when they are exactly the applied local patches of this repository or,
+# when a patch was refreshed for the new pins, of the --previous-repo-rev
+# tooling the live stack was installed with (its tree still carries the old
+# version of the patch; switch_code discards it and applies the new one).
 module_diff_is_only_managed_patches() {
-    local dir="$1" module patch patched_files changed
+    local dir="$1" module
     git -C "$dir" diff --quiet && return 0
     module="$(basename "$dir")"
-    patched_files=""
-    for patch in "$SCRIPT_DIR/patches/$module"/*.patch; do
-        [ -f "$patch" ] || continue
-        git -C "$dir" apply --reverse --check "$patch" 2>/dev/null || return 1
-        patched_files+="$(git -C "$dir" apply --numstat "$patch" | awk '{print $3}')"$'\n'
-    done
+    patches_explain_diff "$dir" current "$module" && return 0
+    [ -n "${PREVIOUS_REPO_REV:-}" ] && patches_explain_diff "$dir" previous "$module"
+}
+
+# patch_names SET MODULE — the module's patch file names in the current tree
+# (SET=current) or in the --previous-repo-rev commit (SET=previous).
+patch_names() {
+    if [ "$1" = current ]; then
+        for patch in "$SCRIPT_DIR/patches/$2"/*.patch; do
+            [ -f "$patch" ] && basename "$patch"
+        done
+    else
+        git -C "$REPO_DIR" ls-tree --name-only "${PREVIOUS_REPO_REV}:scripts/patches/$2" 2>/dev/null | grep '\.patch$'
+    fi
+    return 0
+}
+
+# patch_text SET MODULE NAME — one patch file's content (stdout).
+patch_text() {
+    if [ "$1" = current ]; then
+        cat "$SCRIPT_DIR/patches/$2/$3"
+    else
+        git -C "$REPO_DIR" show "${PREVIOUS_REPO_REV}:scripts/patches/$2/$3"
+    fi
+}
+
+# patches_explain_diff DIR SET MODULE — every patch of SET is applied in DIR and
+# the tracked changes touch no file outside them. No patch = nothing explains.
+# Patches go to git on stdin, so nothing is written (preflight is read-only).
+patches_explain_diff() {
+    local dir="$1" set="$2" module="$3" name text patched_files="" changed any=1
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        any=0
+        text="$(patch_text "$set" "$module" "$name")" || return 1
+        git -C "$dir" apply --reverse --check - <<< "$text" 2>/dev/null || return 1
+        patched_files+="$(git -C "$dir" apply --numstat - <<< "$text" | awk '{print $3}')"$'\n'
+    done < <(patch_names "$set" "$module")
+    [ "$any" = 0 ] || return 1
     changed="$(git -C "$dir" diff --name-only)"
     [ -z "$(comm -23 <(printf '%s\n' "$changed" | sort -u) <(printf '%s' "$patched_files" | sort -u))" ]
 }
@@ -595,7 +650,7 @@ previous_repo_rev_mismatches() {
 }
 
 preflight_checks() {
-    local mode="$1" label rel url branch rev dir free_gb name humans mismatches
+    local mode="$1" label rel url branch rev dir free_gb name humans mismatches out
     CHECK_FAILS=0
     echo "== Preflight (${mode})"
     for tool in docker git python3 flock sha256sum cmp comm; do
@@ -676,6 +731,14 @@ preflight_checks() {
                 cmp -s "$STACK_DIR/configs/modules/$name.conf" "$STACK_DIR/configs/modules/$name.conf.dist"
         fi
     done
+    # The cutover's switch_config adds the Docker log cap to the live override:
+    # a refusal must surface here, before any downtime, never after switch_code.
+    if out="$("$SCRIPT_DIR/ensure-override-blocks.sh" --stack-dir "$STACK_DIR" --logging --check 2>&1)"; then
+        check_ok "docker-compose.override.yml takes the Docker log cap ($(tail -n 1 <<< "$out" | sed 's/^.*: //'))"
+    else
+        check_fail "docker-compose.override.yml cannot take the Docker log cap (ensure-override-blocks.sh refuses):"
+        sed -n 's/^/           /p' <<< "$out"
+    fi
     while IFS='|' read -r label rel url branch rev <&3; do
         dir="$STACK_DIR/$rel"
         if [ "$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null)" != "$branch" ]; then
@@ -996,12 +1059,16 @@ assert_rehearsal_isolated() {
 }
 
 # rehearsal_env OUT DB_PASSWORD — AC_* environment for the rehearsal
-# worldserver: the live overlays after migration, pointed at the rehearsal DB.
+# worldserver: the live overlays after the cutover's override migration
+# (ensure-override-blocks.sh, migrate-ac-env.sh), pointed at the rehearsal DB.
 rehearsal_env() {
     local out="$1" password="$2" src
     src="$(staging_src)"
     cp "$STACK_DIR/docker-compose.override.yml" "$REH_WORK/override.yml"
     cp "$STACK_DIR/docker-compose.admin.yml" "$REH_WORK/admin.yml" 2>/dev/null || printf 'services: {}\n' > "$REH_WORK/admin.yml"
+    # The same override migration as the cutover's switch_config.
+    "$SCRIPT_DIR/ensure-override-blocks.sh" --override "$REH_WORK/override.yml" \
+        --backup-dir "$REH_WORK/pre-override" --logging >/dev/null
     "$SCRIPT_DIR/migrate-ac-env.sh" --override "$REH_WORK/override.yml" --admin "$REH_WORK/admin.yml" \
         --backup-dir "$REH_WORK/pre-migrate" ${PIN_ARGS[@]+"${PIN_ARGS[@]}"} \
         --validate-against "$src/src/server/apps/worldserver/worldserver.conf.dist" \
@@ -1506,11 +1573,14 @@ cmd_cutover() {
     fi
 
     if ! step_done switch_config; then
-        log "Refreshing config templates and migrating AC_* names"
+        log "Refreshing config templates, adding the Docker log cap and migrating AC_* names"
         for name in "${ETC_CONFS[@]}"; do
             run rm -f "$STACK_DIR/env/dist/etc/$name.conf" "$STACK_DIR/env/dist/etc/$name.conf.dist"
         done
         refresh_module_confs "$STACK_DIR/configs/modules" "$STACK_DIR"
+        # Docker log cap (+ ac-database stop grace period): idempotent, so a
+        # resumed step changes nothing; preflight already ran its --check.
+        run "$SCRIPT_DIR/ensure-override-blocks.sh" --stack-dir "$STACK_DIR" --backup-dir "$STATE_DIR/pre-override" --logging
         run "$SCRIPT_DIR/migrate-ac-env.sh" --stack-dir "$STACK_DIR" --backup-dir "$STATE_DIR/pre-migrate" \
             ${PIN_ARGS[@]+"${PIN_ARGS[@]}"} \
             --validate-against "$STACK_DIR/src/server/apps/worldserver/worldserver.conf.dist" \
@@ -1572,8 +1642,30 @@ cmd_cutover() {
         # From here on the databases change (pre-db-import SQL, then db-import):
         # rollback must restore them.
         mark_started BOOT_STARTED
-        # ac-database kept running since the stop step. Idempotent: a resumed
-        # boot step applies the files again (also after db-import ran).
+        # The override's new logging block (and stop_grace_period) recreates
+        # ac-database at the next `compose up`: do it here, under control, with
+        # the full stop timeout for a clean InnoDB shutdown, and wait until it
+        # is healthy (also covers a resume right after a host reboot) before
+        # the SQL below. A resumed boot step (e.g. the cutover process was
+        # killed while waiting for World Initialized) can find the switched
+        # realm running, and after a host reboot the boot unit has started
+        # ac-authserver: stop both first, so the database never goes away
+        # under a running server. On a first pass these stops do nothing.
+        log "Recreating ac-database with the switched override (realm stopped, clean database stop, then up until healthy)"
+        run compose stop -t "$STOP_TIMEOUT" ac-worldserver
+        run compose stop ac-authserver
+        # After a reboot the login server's depends_on may still be running
+        # ac-db-import (switched images) against the database: let it finish.
+        if [ "$(container_status ac-db-import)" = running ]; then
+            log "Waiting for the running ac-db-import to finish before the database recreate"
+            run docker wait ac-db-import
+        fi
+        run compose stop -t "$STOP_TIMEOUT" ac-database
+        if ! run compose up -d --wait --no-build ac-database; then
+            stop_realm_and_die "ac-database did not come back healthy after its recreate (docker logs ac-database); the stack was not started."
+        fi
+        # Idempotent: a resumed boot step applies the files again (also after
+        # db-import ran).
         log "Applying the pre-db-import SQL to ac-database"
         # The $ expands in the container's shell (its root password), not here.
         # shellcheck disable=SC2016
@@ -1923,6 +2015,18 @@ cmd_rollback() {
     else
         log "Images untouched (cutover stopped before snapshot_state)"
     fi
+
+    # The restored override may differ in ac-database's logging block, so the
+    # final up would recreate the database (with a recreate's default 10 s
+    # stop). Recreate it here instead, while the realm is still stopped and
+    # before restore-azerothcore.sh starts the world server: a clean stop with
+    # the full timeout, then up until healthy.
+    log "Recreating ac-database with the restored override (clean stop, then up until healthy)"
+    run compose stop -t "$STOP_TIMEOUT" ac-worldserver
+    run compose stop ac-authserver
+    run compose stop -t "$STOP_TIMEOUT" ac-database
+    run compose up -d --wait --no-build ac-database \
+        || die "ac-database did not come back healthy after its recreate (docker logs ac-database); the realm is stopped and the databases were not restored yet. Fix the cause and re-run: $0 rollback --state $STATE_DIR"
 
     if rollback_needs_db_restore; then
         log "Restoring the databases from $(basename "$archive")"

@@ -49,7 +49,14 @@ def _stubs(tmp_path: Path, *, ss_output: str = "", include_tailscale: bool = Tru
 printf 'docker %s\\n' "$*" >> "${VERIFY_CALL_LOG:-/dev/null}"
 case "$1" in
   inspect)
-    case "$*" in *ExitCode*) echo 0 ;; *StartedAt*) echo 2026-07-12T00:00:00Z ;; *) echo running ;; esac ;;
+    last="${@: -1}"
+    case "$*" in
+      *ExitCode*) echo 0 ;;
+      *StartedAt*) echo "${FAKE_STARTED_AT:-2026-07-12T00:00:00Z}" ;;
+      *LogConfig*) echo "${FAKE_LOG_CONFIG:-json-file 100m 10}" ;;
+      *State.Status*) case " ${FAKE_NOT_RUNNING:-} " in *" $last "*) echo exited ;; *) echo running ;; esac ;;
+      *) echo running ;;
+    esac ;;
   exec) case "$*" in
     *localAddress*) echo "${FAKE_REALM_LOCAL:-}" ;;
     *data-version*) echo "INSTALLED_VERSION=${FAKE_CLIENT_DATA:-v20.0}" ;;
@@ -65,7 +72,7 @@ esac
     _executable(bind / "crontab", "#!/bin/sh\necho '0 3 * * * /opt/stacks/azerothcore/backup.sh'\n")
     _executable(bind / "ss", f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(ss_output)}\n")
     _executable(bind / "systemctl", "#!/bin/sh\nexit 0\n")
-    for command in ("awk", "date", "find", "grep", "gzip", "head", "ls", "paste", "python3", "sed", "sort", "tail", "tar", "tr", "wc"):
+    for command in ("awk", "date", "find", "grep", "gzip", "head", "ls", "paste", "python3", "sed", "sort", "stat", "tail", "tar", "tr", "wc"):
         target = shutil.which(command)
         assert target, f"test prerequisite missing: {command}"
         if not (bind / command).exists():
@@ -411,13 +418,70 @@ def test_admin_overlay_var_without_a_loaded_key_fails(tmp_path):
     assert "docker-compose.admin.yml sets AC_AI_PLAYERBOT_ENABLED, which no loaded config key reads" in r.stdout
 
 
-def test_missing_property_and_stale_mmaps_in_the_current_boot_fail(tmp_path):
+BOOT_HITS = ("> Config: Missing property Playerbots.Enabled in config file\n"
+             "mmap tile 0001 was built with generator v19, expected v20\nWORLD: World Initialized\n")
+
+
+def test_missing_property_and_stale_mmaps_in_the_current_boots_server_log_fail(tmp_path):
     stack, bind = _stack(tmp_path), _stubs(tmp_path)
-    r = _run(stack, bind, FAKE_BOOT_LOG=(
-        "> Config: Missing property Playerbots.Enabled in config file\\n"
-        "mmap tile 0001 was built with generator v19, expected v20\\nWORLD: World Initialized\\n"))
+    (stack / "logs" / "Server.log").write_text(BOOT_HITS)
+    r = _run(stack, bind)
+    assert "[FAIL] 1 'Missing property' warning(s) this boot" in r.stdout
+    assert "Missing property Playerbots.Enabled" in r.stdout
+    assert "[FAIL] 1 mmap generator-version error(s) this boot" in r.stdout
+    assert "docker logs" not in (tmp_path / "calls.log").read_text()
+
+
+def test_a_clean_server_log_passes_even_when_the_docker_log_has_old_hits(tmp_path):
+    # A rotated json-file log is not this boot's evidence; Server.log is.
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    r = _run(stack, bind, FAKE_BOOT_LOG=BOOT_HITS.replace("\n", "\\n"))
+    assert "[OK] no 'Missing property' config warnings this boot" in r.stdout
+    assert "[OK] no mmap generator-version errors this boot" in r.stdout
+    assert "Server.log not from this boot" not in r.stdout
+
+
+def test_a_stale_server_log_falls_back_to_docker_logs_since_the_start(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    os.utime(stack / "logs" / "Server.log", (1_700_000_000, 1_700_000_000))  # 2023: before the start
+    r = _run(stack, bind, FAKE_BOOT_LOG=BOOT_HITS.replace("\n", "\\n"))
+    assert "[INFO] Server.log not from this boot" in r.stdout
     assert "[FAIL] 1 'Missing property' warning(s) this boot" in r.stdout
     assert "[FAIL] 1 mmap generator-version error(s) this boot" in r.stdout
+    assert "docker logs --since 2026-07-12T00:00:00Z ac-worldserver" in (tmp_path / "calls.log").read_text()
+
+
+def test_a_missing_server_log_falls_back_to_docker_logs(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    (stack / "logs" / "Server.log").unlink()
+    r = _run(stack, bind, FAKE_BOOT_LOG="WORLD: World Initialized\\n")
+    assert "[INFO] Server.log missing; Check 25 read docker logs" in r.stdout
+    assert "[OK] no 'Missing property' config warnings this boot" in r.stdout
+
+
+def test_running_containers_must_carry_the_docker_log_cap(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    r = _run(stack, bind)
+    for name in ("ac-worldserver", "ac-authserver", "ac-database"):
+        assert f"[OK] {name} logs are capped (json-file, 10 x 100m)" in r.stdout
+    assert "{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config \"max-size\"}} " \
+        "{{index .HostConfig.LogConfig.Config \"max-file\"}}" in (tmp_path / "calls.log").read_text()
+
+
+def test_an_uncapped_container_log_fails(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    r = _run(stack, bind, FAKE_LOG_CONFIG="json-file <no value> <no value>")
+    assert "[FAIL] ac-database log config is 'json-file <no value> <no value>', expected 'json-file 100m 10'" in r.stdout
+    assert r.returncode == 1
+    _assert_complete_summary(r)
+
+
+def test_the_log_cap_check_skips_a_container_that_is_not_running(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    r = _run(stack, bind, FAKE_NOT_RUNNING="ac-authserver", FAKE_LOG_CONFIG="local")
+    assert "[INFO] Docker log cap of ac-authserver not checked (not running)" in r.stdout
+    assert "[FAIL] ac-authserver log config" not in r.stdout
+    assert "[FAIL] ac-worldserver log config is 'local'" in r.stdout
 
 
 def test_client_data_version_must_match_the_pin(tmp_path):
@@ -429,4 +493,6 @@ def test_client_data_version_must_match_the_pin(tmp_path):
 def test_unpinned_checkouts_fail(tmp_path):
     stack, bind = _stack(tmp_path), _stubs(tmp_path)
     r = _run(stack, bind)
-    assert "pinned 3f2969ddb0da" in r.stdout
+    versions = (Path(__file__).resolve().parents[1] / "upstream-versions.env").read_text()
+    core_rev = next(line.split("=", 1)[1] for line in versions.splitlines() if line.startswith("AC_CORE_REV="))
+    assert f"pinned {core_rev[:12]}" in r.stdout

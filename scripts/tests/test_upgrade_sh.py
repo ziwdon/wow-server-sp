@@ -26,6 +26,21 @@ ROOT_GUARD = (
 )
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": "/dev/null"}
+ENSURE_ROOT_GUARD = (
+    'if [ "${EUID:-$(id -u)}" -eq 0 ]; then\n'
+    '    echo "ERROR: do not run as root; the override must stay owned by your user." >&2\n'
+    '    exit 1\n'
+    'fi\n'
+)
+# A live override as the installer wrote it before the Docker log cap.
+LIVE_OVERRIDE = (
+    "services:\n"
+    "  ac-database:\n    volumes:\n      - ./data/mysql:/var/lib/mysql\n\n"
+    "  ac-worldserver:\n    restart: \"no\"\n    environment:\n"
+    '      AC_PLAYERBOTS_ENABLED: "1"\n      AC_PLAYERBOTS_MIN_RANDOM_BOTS: "500"\n\n'
+    "  ac-authserver:\n    ports:\n      - \"127.0.0.1:3724:3724\"\n\n"
+    "  ac-db-import:\n    volumes:\n      - ./data/sql/custom/db_world:/azerothcore/data/sql/custom/db_world:ro\n"
+)
 MUTATING = (" stop", "docker tag", "docker run", "compose up", "docker volume create", "docker start",
             "docker rm", "docker image rm", "docker network create")
 
@@ -59,6 +74,9 @@ def _fixture(tmp_path: Path):
         text = (tools / name).read_text()
         assert ROOT_GUARD in text
         (tools / name).write_text(text.replace(ROOT_GUARD, "", 1))
+    text = (tools / "ensure-override-blocks.sh").read_text()
+    assert ENSURE_ROOT_GUARD in text
+    (tools / "ensure-override-blocks.sh").write_text(text.replace(ENSURE_ROOT_GUARD, "", 1))
     stack = tmp_path / "stack"
     core = _repo(stack, "Playerbot", "https://example.invalid/core.git")
     revs = {"core": core}
@@ -66,6 +84,7 @@ def _fixture(tmp_path: Path):
         revs[module] = _repo(stack / "modules" / module, "master", f"https://example.invalid/{module}.git")
     (stack / ".env").write_text("COMPOSE_PROJECT_NAME=azerothcore\nDOCKER_IMAGE_TAG=playerbot-local\n"
                                 "DOCKER_USER_ID=1000\nDOCKER_GROUP_ID=1000\n")
+    (stack / "docker-compose.override.yml").write_text(LIVE_OVERRIDE)
     for sub in ("logs", "backups", "configs/modules", "env/dist/etc"):
         (stack / sub).mkdir(parents=True, exist_ok=True)
     (stack / "logs" / "Errors.log").write_text("")
@@ -1156,9 +1175,7 @@ def _rehearse_fixture(tmp_path: Path, admin_extra: dict | None = None):
     services = tmp_path / "repo/wow-server-sp-admin/app/services"
     services.mkdir(parents=True)
     shutil.copy(SCRIPTS_DIR.parent / "wow-server-sp-admin/app/services/env_var.py", services / "env_var.py")
-    (stack / "docker-compose.override.yml").write_text(
-        "services:\n  ac-worldserver:\n    environment:\n"
-        '      AC_PLAYERBOTS_ENABLED: "1"\n      AC_PLAYERBOTS_MIN_RANDOM_BOTS: "500"\n')
+    (stack / "docker-compose.override.yml").write_text(LIVE_OVERRIDE)
     admin_env = {"AC_RATE_XP_KILL": "2", "AC_DUNGEON_FINDER_OPTIONS_MASK": "5", **(admin_extra or {})}
     (stack / "docker-compose.admin.yml").write_text(
         "services:\n  ac-worldserver:\n    environment:\n"
@@ -2163,7 +2180,14 @@ def test_d5_cutover_applies_the_pre_db_import_sql_to_ac_database_after_boot_star
     assert LIVE_DB_CLIENT in lines[guard] and '"$@" sh | markers: ' in lines[apply]  # the file goes in on stdin
     assert apply < guard < _index(lines, "docker compose up -d --no-build"), lines
     assert "BOOT_STARTED=1" in lines[apply]
-    assert lines[apply - 1] == f"sync {state / 'state.env'}"  # the boot marker is on disk before the first change
+    # The boot marker is on disk before the first change: the controlled
+    # ac-database recreate (amendment R6), which comes before the SQL.
+    db_stop = _index(lines, "docker compose stop -t 120 ac-database |")
+    db_up = _index(lines, "docker compose up -d --wait --no-build ac-database |")
+    # The realm stop that guards the database recreate is the first change.
+    ws_stop = _index(lines, "docker compose stop -t 120 ac-worldserver |")
+    assert lines[ws_stop - 1] == f"sync {state / 'state.env'}"
+    assert ws_stop < db_stop < db_up < apply
     header, _, fed = (tmp_path / "calls.sql").read_text().partition("\n")
     assert header.startswith(f"== {LIVE_DB_CLIENT}") and fed == sql.read_text()
     text = (state / "state.env").read_text()
@@ -2196,7 +2220,9 @@ def test_d5_a_failing_pre_db_import_sql_stops_the_cutover_before_the_stack_start
     assert r.returncode == 1, r.stdout + r.stderr
     assert shown in r.stderr
     assert "Server is stopped" in r.stderr and f"rollback --state {state}" in r.stderr
-    assert "compose up" not in _calls(tmp_path)
+    # Only the database came up (its controlled recreate); the stack never did.
+    ups = [line for line in _calls(tmp_path).splitlines() if "compose up" in line]
+    assert ups and all(line.startswith("docker compose up -d --wait --no-build ac-database |") for line in ups), ups
     text = (state / "state.env").read_text()
     assert "BOOT_STARTED=1" in text and "STEP_boot" not in text and "PRE_DB_IMPORT_APPLIED" not in text
 
@@ -2263,3 +2289,244 @@ def test_d5_a_dry_run_cutover_prints_the_pre_db_import_sql_without_running_it(tm
     assert out[apply].startswith("+ docker exec -i ac-database ")
     assert apply < _index(out, "+ compose up -d --no-build")
     assert "docker exec -i" not in _calls(tmp_path)
+
+
+# Docker log cap (Task 2: ensure-override-blocks.sh, amendments R6/R7) --------
+
+CONFLICTING_LOGGING = LIVE_OVERRIDE.replace(
+    "  ac-authserver:\n", "  ac-authserver:\n    logging:\n      driver: local\n", 1)
+
+
+def _switch_config_fixture(tmp_path: Path):
+    """A cutover resumed at switch_config whose migrate-ac-env.sh stub stops it."""
+    tools, stack, bind, _ = _addendum_fixture(tmp_path)
+    _stopped(tmp_path, "ac-worldserver", "ac-authserver")
+    _stub_script(bind / "rm", "rm")
+    _stub_script(tools / "migrate-ac-env.sh", "migrate-ac-env.sh", rc=1)  # record argv, stop there
+    for module, name in (("mod-playerbots", "playerbots"), ("mod-ah-bot-plus", "mod_ahbot"),
+                         ("mod-individual-progression", "individualProgression")):
+        (stack / "modules" / module / "conf").mkdir()
+        (stack / "modules" / module / "conf" / f"{name}.conf.dist").write_text(f"{name}.X = 1\n")
+    state = _cutover_state(tmp_path, stack, _before("switch_config"), ADMIN_WAS_RUNNING="true")
+    return tools, stack, bind, state
+
+
+def test_log_cap_dry_run_cutover_prints_the_ensure_call_before_migrate_ac_env(tmp_path):
+    tools, stack, bind, previous = _addendum_fixture(tmp_path)
+    _stage_env(tmp_path, tools, _git("rev-parse", "HEAD", cwd=stack))
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes",
+             "--skip-rehearsal", "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = r.stdout.splitlines()
+    ensure = _index(out, "ensure-override-blocks.sh --stack-dir")
+    assert out[ensure].startswith("+ ")
+    assert f"--stack-dir {stack} --backup-dir " in out[ensure] and "/pre-override --logging" in out[ensure]
+    assert ensure < _index(out, "+ " + str(tools / "migrate-ac-env.sh"))
+    assert "[OK]   docker-compose.override.yml takes the Docker log cap (5 change(s) can be applied)" in r.stdout
+    assert (stack / "docker-compose.override.yml").read_text() == LIVE_OVERRIDE
+
+
+def test_log_cap_switch_config_adds_the_blocks_to_the_live_override_before_migrating(tmp_path):
+    yaml = pytest.importorskip("yaml")
+    tools, stack, bind, state = _switch_config_fixture(tmp_path)
+    inode = (stack / "docker-compose.override.yml").stat().st_ino
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes")
+    assert r.returncode == 1  # the migrate stub stops it right after
+    services = yaml.safe_load((stack / "docker-compose.override.yml").read_text())["services"]
+    for name in ("ac-database", "ac-worldserver", "ac-authserver", "ac-db-import"):
+        assert services[name]["logging"]["options"] == {"max-size": "100m", "max-file": "10"}, name
+    assert services["ac-database"]["stop_grace_period"] == "120s"
+    assert (stack / "docker-compose.override.yml").stat().st_ino == inode
+    assert (state / "pre-override/docker-compose.override.yml.pre-blocks").read_text() == LIVE_OVERRIDE
+    assert "migrate-ac-env.sh --stack-dir" in _calls(tmp_path)
+    # A resumed switch_config changes nothing more (no duplicated blocks).
+    first = (stack / "docker-compose.override.yml").read_bytes()
+    _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes")
+    assert (stack / "docker-compose.override.yml").read_bytes() == first
+
+
+def test_log_cap_preflight_fails_on_an_override_the_cutover_would_refuse(tmp_path):
+    tools, stack, bind, previous = _fixture(tmp_path)
+    (stack / "docker-compose.override.yml").write_text(CONFLICTING_LOGGING)
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    assert r.returncode == 1
+    assert "[FAIL] docker-compose.override.yml cannot take the Docker log cap" in r.stdout
+    assert "ac-authserver: logging is already set to" in r.stdout
+
+
+def test_log_cap_refusal_stops_a_fresh_cutover_before_the_confirmation(tmp_path):
+    tools, stack, bind, previous = _addendum_fixture(tmp_path)
+    core = _git("rev-parse", "HEAD", cwd=stack)
+    _stage_env(tmp_path, tools, core)
+    _rehearsal_result(tmp_path, tools, core)
+    (stack / "docker-compose.override.yml").write_text(CONFLICTING_LOGGING)
+    # No --yes: reaching the UPGRADE prompt would fail differently (no stdin).
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous)
+    assert r.returncode == 1
+    assert "preflight failed; nothing was changed" in r.stderr
+    assert "Type UPGRADE" not in r.stdout + r.stderr
+    _no_mutation(tmp_path)
+    assert not list((tmp_path / "work").glob("cutover-*"))
+    assert (stack / "docker-compose.override.yml").read_text() == CONFLICTING_LOGGING
+
+
+def test_log_cap_boot_step_recreates_the_database_under_control_before_the_pre_db_import_sql(tmp_path):
+    tools, stack, bind, state = _resume_fixture(tmp_path, "boot", IMAGES_SWITCH_STARTED="1")
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes",
+             PEEK_STATE=str(state / "state.env"), STOP_TIMEOUT="77")
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = _calls(tmp_path).splitlines()
+    db_stop = _index(lines, "docker compose stop -t 77 ac-database |")
+    db_up = _index(lines, "docker compose up -d --wait --no-build ac-database |")
+    sql = _index(lines, LIVE_DB_CLIENT)
+    stack_up = next(i for i, line in enumerate(lines) if line.startswith("docker compose up -d --no-build"))
+    ws_stop = _index(lines, "docker compose stop -t 77 ac-worldserver |")
+    auth_stop = _index(lines, "docker compose stop ac-authserver |")
+    assert "BOOT_STARTED=1" in lines[ws_stop]
+    # The realm is stopped before the database goes away (a resumed boot step
+    # can find the switched world server running).
+    assert ws_stop < auth_stop < db_stop < db_up < sql < stack_up, lines
+
+
+def test_log_cap_a_database_that_does_not_come_back_stops_the_boot_before_the_sql(tmp_path):
+    tools, stack, bind, state = _resume_fixture(tmp_path, "boot", IMAGES_SWITCH_STARTED="1")
+    docker = bind / "docker"
+    docker.write_text(docker.read_text().replace(
+        'case "$*" in\n  "compose up "*)',
+        'case "$*" in\n  "compose up -d --wait "*) exit 1 ;;\n  "compose up "*)', 1))
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes")
+    assert r.returncode == 1
+    assert "ac-database did not come back healthy" in r.stderr and "Server is stopped" in r.stderr
+    assert not (tmp_path / "calls.sql").exists()
+    assert "STEP_boot" not in (state / "state.env").read_text()
+
+
+def test_log_cap_rollback_recreates_the_database_before_the_restore_starts_the_world_server(tmp_path):
+    tools, stack, bind, _ = _addendum_fixture(tmp_path)
+    _stub_script(tools / "restore-azerothcore.sh", "restore-azerothcore.sh")
+    state = _cutover_state(tmp_path, stack, _before("admin"), ADMIN_WAS_RUNNING="true",
+                           IMAGES_SWITCH_STARTED="1", BOOT_STARTED="1")
+    r = _run(tmp_path, tools, stack, bind, "rollback", "--state", str(state), "--yes", STOP_TIMEOUT="77")
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = _calls(tmp_path).splitlines()
+    restore = _index(lines, "restore-azerothcore.sh ")
+    db_stop = _index(lines, "docker compose stop -t 77 ac-database |")
+    db_up = _index(lines, "docker compose up -d --wait --no-build ac-database |")
+    up = next(i for i, line in enumerate(lines) if line.startswith("docker compose up -d --no-build"))
+    # restore-azerothcore.sh starts the world server: the database must not be
+    # stopped after it, only before.
+    assert db_stop < db_up < restore < up, lines
+    assert not any("stop" in line and "ac-database" in line for line in lines[restore:]), lines
+    # The restored override is the pre-upgrade one (its logging-free blocks).
+    assert (stack / "docker-compose.override.yml").read_text() == "services: {} # pre-upgrade override\n"
+
+
+def test_log_cap_rehearsal_applies_the_override_migration_to_its_copy_only(tmp_path):
+    tools, stack, bind, archive, env = _rehearse_fixture(tmp_path)
+    r = _run(tmp_path, tools, stack, bind, "rehearse", "--archive", str(archive), **env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    copy = (_rehearsal_dir(tmp_path) / "override.yml").read_text()
+    assert copy.count("    logging:\n      driver: json-file\n") == 4
+    assert "    stop_grace_period: 120s\n" in copy
+    assert (stack / "docker-compose.override.yml").read_text() == LIVE_OVERRIDE
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 review: capped Docker logs and the realm around the database recreate.
+
+def _no_world_init_in_docker_logs(bind: Path) -> None:
+    docker = bind / "docker"
+    docker.write_text(docker.read_text().replace(
+        '"logs --since "*) echo "WORLD: World Initialized In 10 seconds" ;;', '"logs --since "*) : ;;', 1))
+
+
+def test_review_preflight_finds_world_initialized_in_a_current_server_log(tmp_path):
+    # A capped Docker log has rotated the boot line away; Server.log (truncated
+    # at every start, written after StartedAt) still holds it.
+    tools, stack, bind, previous = _fixture(tmp_path)
+    _no_world_init_in_docker_logs(bind)
+    (stack / "logs").mkdir(exist_ok=True)
+    (stack / "logs/Server.log").write_text("WORLD: World Initialized In 10 seconds\n")
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    assert "[OK]   ac-worldserver reached World Initialized this boot" in r.stdout, r.stdout + r.stderr
+
+
+def test_review_preflight_ignores_a_server_log_from_an_earlier_boot(tmp_path):
+    tools, stack, bind, previous = _fixture(tmp_path)
+    _no_world_init_in_docker_logs(bind)
+    (stack / "logs").mkdir(exist_ok=True)
+    log = stack / "logs/Server.log"
+    log.write_text("WORLD: World Initialized In 10 seconds\n")
+    old = 1700000000  # 2023, before the stub's StartedAt
+    os.utime(log, (old, old))
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    assert "[OK]   ac-worldserver reached World Initialized this boot" not in r.stdout
+    assert r.returncode != 0
+
+
+def test_review_resumed_boot_step_stops_a_running_realm_before_the_database(tmp_path):
+    # The cutover process was killed while waiting for World Initialized: the
+    # switched realm is running when the boot step resumes.
+    tools, stack, bind, _ = _addendum_fixture(tmp_path)
+    _stub_verifier(tools)
+    _stub_script(tmp_path / "repo/wow-server-sp-admin/scripts/redeploy-azerothcore-admin.sh", "admin-redeploy")
+    state = _cutover_state(tmp_path, stack, _before("boot"), ADMIN_WAS_RUNNING="true",
+                           IMAGES_SWITCH_STARTED="1", BOOT_STARTED="1")
+    (state / "counts-before.txt").write_text("0 0\n")
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes", STOP_TIMEOUT="77")
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = _calls(tmp_path).splitlines()
+    ws_stop = _index(lines, "docker compose stop -t 77 ac-worldserver |")
+    auth_stop = _index(lines, "docker compose stop ac-authserver |")
+    db_stop = _index(lines, "docker compose stop -t 77 ac-database |")
+    assert ws_stop < auth_stop < db_stop, lines
+
+
+def test_review_resumed_boot_step_waits_for_a_running_db_import_before_the_database(tmp_path):
+    # After a reboot the boot unit's login server started ac-db-import, which is
+    # still applying updates when the operator resumes the cutover.
+    tools, stack, bind, _ = _addendum_fixture(tmp_path)
+    _stub_verifier(tools)
+    _stub_script(tmp_path / "repo/wow-server-sp-admin/scripts/redeploy-azerothcore-admin.sh", "admin-redeploy")
+    docker = bind / "docker"
+    docker.write_text(docker.read_text().replace(
+        'case " ${FAKE_STOPPED:-} ac-db-import " in',
+        'case " ${FAKE_STOPPED:-} " in', 1))
+    state = _cutover_state(tmp_path, stack, _before("boot"), ADMIN_WAS_RUNNING="true",
+                           IMAGES_SWITCH_STARTED="1", BOOT_STARTED="1")
+    (state / "counts-before.txt").write_text("0 0\n")
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes", STOP_TIMEOUT="77")
+    lines = _calls(tmp_path).splitlines()
+    assert _index(lines, "docker wait ac-db-import") < _index(lines, "docker compose stop -t 77 ac-database |"), lines
+
+
+def _module_patch(tmp_path: Path, module_dir: Path, text: str, name: str) -> str:
+    """A patch that turns module_dir's committed README into `text`."""
+    scratch = tmp_path / f"patch-{name}"
+    _git("clone", "-q", str(module_dir), str(scratch), cwd=tmp_path)
+    (scratch / "README").write_text(text)
+    return _git("diff", cwd=scratch) + "\n"
+
+
+@pytest.mark.parametrize("live_has, ok", [("old", True), ("other", False)])
+def test_preflight_accepts_the_previous_toolings_version_of_a_refreshed_patch(tmp_path, live_has, ok):
+    # The pins moved and the mod-playerbots patch was refreshed for the new
+    # tree: the live checkout still carries the version the stack was installed
+    # with (--previous-repo-rev). switch_code discards it and applies the new one.
+    tools, stack, bind, _ = _fixture(tmp_path)
+    live = stack / "modules/mod-playerbots"
+    patches = tools / "patches/mod-playerbots"
+    shutil.rmtree(patches)
+    patches.mkdir()
+    old = _module_patch(tmp_path, live, "old patched line\n", "old")
+    (patches / "0001-x.patch").write_text(old)
+    _git("add", "-A", ".", cwd=tmp_path / "repo")
+    _git("commit", "-qm", "tooling with the old patch", cwd=tmp_path / "repo")
+    previous = _git("rev-parse", "HEAD", cwd=tmp_path / "repo")
+    (patches / "0001-x.patch").write_text(_module_patch(tmp_path, live, "refreshed patched line\n", "new"))
+    (live / "README").write_text("old patched line\n" if live_has == "old" else "a local edit\n")
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    if ok:
+        assert f"[OK]   mod-playerbots: {live} clean at" in r.stdout, r.stdout + r.stderr
+    else:
+        assert f"[FAIL] mod-playerbots: {live} has local modifications that are not managed patches" in r.stdout
