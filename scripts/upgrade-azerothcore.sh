@@ -52,7 +52,12 @@ MIN_FREE_GB="${MIN_FREE_GB:-30}"
 MIN_REHEARSAL_MEM_GB="${MIN_REHEARSAL_MEM_GB:-7}"
 IMAGES=(worldserver authserver db-import client-data)
 BUILD_SERVICES=(ac-worldserver ac-authserver ac-db-import ac-client-data-init)
-MODULE_CONFS=("mod-playerbots:playerbots" "mod-individual-progression:individualProgression" "mod-ah-bot-plus:mod_ahbot")
+MODULE_CONFS=("mod-playerbots:playerbots" "mod-individual-progression:individualProgression" "mod-ah-bot-plus:mod_ahbot"
+              "mod-ollama-chat:mod_ollama_chat")
+# Modules a live stack may not have yet: the cutover that first pins one clones
+# it from the staging checkout (no network) and records OLD_REV_<label>=absent,
+# and a rollback removes it again. Every other repository must exist live.
+ADDABLE_MODULES=(mod-ollama-chat)
 ETC_CONFS=(worldserver authserver dbimport)
 REHEARSAL_NET="acup-rehearsal-net"
 # The admin stack is optional: recorded at cutover start (image + compose file).
@@ -62,10 +67,91 @@ CLIENT_DATA_FACTS=(CLIENT_DATA_LIVE CLIENT_DATA_TARGET CLIENT_DATA_ROLLBACK_VOLU
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/upstream-versions.sh"
 
-# load_versions — pinned revisions plus the candidate image tag derived from them.
+# load_versions — pinned revisions plus the build id and candidate image tag
+# derived from them (see build_id).
 load_versions() {
     load_upstream_versions "$VERSIONS_FILE" || return 1
-    CANDIDATE_TAG="upgrade-${AC_CORE_REV:0:12}"
+    BUILD_ID="$(build_id)"
+    CANDIDATE_TAG="upgrade-${BUILD_ID}"
+}
+
+# build_id — the first 12 hex of sha256 over every pinned *_REV, in
+# upstream_repo_specs order, one per line (each newline-terminated). It names
+# the candidate tag, the staging checkout, the stage env and the build log, so
+# a module bump gets its own tag too (a core SHA alone did not change it).
+build_id() {
+    local label rel url branch rev revs=""
+    while IFS='|' read -r label rel url branch rev <&3; do
+        revs+="${rev}"$'\n'
+    done 3< <(upstream_repo_specs)
+    printf '%s' "$revs" | sha256sum | cut -c1-12
+}
+
+# spec_rev_key LABEL — the upstream-versions.env key holding LABEL's revision.
+spec_rev_key() {
+    case "$1" in
+        core) echo AC_CORE_REV ;;
+        mod-playerbots) echo MOD_PLAYERBOTS_REV ;;
+        mod-ah-bot-plus) echo MOD_AHBOT_REV ;;
+        mod-individual-progression) echo MOD_IP_REV ;;
+        mod-ollama-chat) echo MOD_OLLAMA_CHAT_REV ;;
+        *) return 1 ;;
+    esac
+}
+
+# addable_module LABEL — LABEL may be absent from a live stack (ADDABLE_MODULES).
+addable_module() {
+    local m
+    for m in "${ADDABLE_MODULES[@]}"; do [ "$m" = "$1" ] && return 0; done
+    return 1
+}
+
+# live_absent LABEL REL — LABEL is an addable module whose live dir does not
+# exist at all (not even as a dangling link): a stack that has not got it yet.
+live_absent() {
+    addable_module "$1" && [ ! -e "$STACK_DIR/$2" ] && [ ! -L "$STACK_DIR/$2" ]
+}
+
+# has_spec LABEL — the pinned repositories include LABEL.
+has_spec() {
+    local label rel url branch rev found=1
+    while IFS='|' read -r label rel url branch rev <&3; do
+        [ "$label" = "$1" ] && found=0
+    done 3< <(upstream_repo_specs)
+    return "$found"
+}
+
+# conf_dist_paths ROOT — every .conf.dist the AC_* overrides are validated
+# against: the core's worldserver.conf.dist, then each MODULE_CONFS template.
+conf_dist_paths() {
+    local root="$1" spec
+    printf '%s\n' "$root/src/server/apps/worldserver/worldserver.conf.dist"
+    for spec in "${MODULE_CONFS[@]}"; do
+        printf '%s\n' "$root/modules/${spec%%:*}/conf/${spec#*:}.conf.dist"
+    done
+}
+
+# validate_against_args ROOT — sets VALIDATE_ARGS to --validate-against for each
+# conf_dist_paths entry (migrate-ac-env.sh checks every migrated/pinned name).
+validate_against_args() {
+    local dist
+    VALIDATE_ARGS=()
+    while IFS= read -r dist; do
+        VALIDATE_ARGS+=(--validate-against "$dist")
+    done < <(conf_dist_paths "$1")
+}
+
+# added_module_path REL — print $STACK_DIR/REL when REL is exactly
+# modules/<name> (a plain name, no "..") and is not a symlink; rollback removes
+# an added module only through this. Returns 1 for anything else.
+added_module_path() {
+    local rel="$1" name
+    name="${rel#modules/}"
+    [ "$rel" = "modules/$name" ] || return 1
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+    case "$name" in *..*) return 1 ;; esac
+    [ ! -L "$STACK_DIR/$rel" ] || return 1
+    printf '%s/modules/%s\n' "$STACK_DIR" "$name"
 }
 
 CMD="${1:-}"
@@ -545,6 +631,11 @@ check_live_switch_collisions() {
     echo "== Live checkout switch check"
     while IFS='|' read -r label rel url branch rev <&3; do
         dir="$STACK_DIR/$rel"
+        if live_absent "$label" "$rel"; then
+            # Nothing local to collide with: the cutover clones it whole.
+            check_ok "$label: not installed yet; the cutover clones it at ${rev:0:12} from the staging checkout"
+            continue
+        fi
         if ! git -C "$dir" cat-file -e "${rev}^{commit}" 2>/dev/null; then
             if [ "$DRY_RUN" = true ]; then
                 check_info "$label: pinned ${rev:0:12} not fetched into $dir yet (dry-run); not checked"
@@ -577,19 +668,25 @@ check_live_switch_collisions() {
 # previous_repo_rev_mismatches — when the --previous-repo-rev tooling pins
 # upstream revisions, print every repository whose pin is not the live HEAD.
 previous_repo_rev_mismatches() {
-    local versions label rel url branch rev key pinned live
+    local versions label rel url branch rev key pinned live shown
     versions="$(git -C "$REPO_DIR" show "${PREVIOUS_REPO_REV}:scripts/upstream-versions.env" 2>/dev/null)" || return 0
     while IFS='|' read -r label rel url branch rev <&3; do
-        case "$label" in
-            core) key=AC_CORE_REV ;;
-            mod-playerbots) key=MOD_PLAYERBOTS_REV ;;
-            mod-ah-bot-plus) key=MOD_AHBOT_REV ;;
-            *) key=MOD_IP_REV ;;
-        esac
+        if ! key="$(spec_rev_key "$label")"; then
+            echo "$label: no upstream-versions.env key is known for this repository"
+            continue
+        fi
         pinned="$(sed -n "s/^${key}=//p" <<< "$versions" | tail -n 1)"
-        live="$(git -C "$STACK_DIR/$rel" rev-parse HEAD 2>/dev/null || echo unknown)"
+        if live_absent "$label" "$rel"; then
+            # Not pinned by that tooling and not installed live: a module the
+            # cutover adds. Pinned there but absent here is a mismatch.
+            [ -z "$pinned" ] && continue
+            live=absent
+        else
+            live="$(git -C "$STACK_DIR/$rel" rev-parse HEAD 2>/dev/null || echo unknown)"
+        fi
         if [ "$pinned" != "$live" ]; then
-            echo "$label: pinned ${pinned:0:12} at ${PREVIOUS_REPO_REV:0:12}, live ${live:0:12}"
+            shown="${pinned:0:12}"
+            echo "$label: pinned ${shown:-none} at ${PREVIOUS_REPO_REV:0:12}, live ${live:0:12}"
         fi
     done 3< <(upstream_repo_specs)
 }
@@ -666,7 +763,9 @@ preflight_checks() {
     done
     for spec in "${MODULE_CONFS[@]}"; do
         name="${spec#*:}"
-        if [ "$name" = mod_ahbot ]; then
+        if live_absent "${spec%%:*}" "modules/${spec%%:*}"; then
+            check_ok "configs/modules/$name.conf: ${spec%%:*} not installed yet (the cutover seeds it)"
+        elif [ "$name" = mod_ahbot ]; then
             check_that "configs/modules/$name.conf differs from its .dist only in AuctionHouseBot.GUIDs" \
                 "configs/modules/$name.conf has edits beyond AuctionHouseBot.GUIDs" \
                 module_conf_matches_dist_except_guids "$STACK_DIR/configs/modules/$name.conf" "$STACK_DIR/configs/modules/$name.conf.dist"
@@ -686,7 +785,9 @@ preflight_checks() {
     fi
     while IFS='|' read -r label rel url branch rev <&3; do
         dir="$STACK_DIR/$rel"
-        if [ "$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null)" != "$branch" ]; then
+        if live_absent "$label" "$rel"; then
+            check_ok "$label: not installed yet (the cutover adds it)"
+        elif [ "$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null)" != "$branch" ]; then
             check_fail "$label: $dir is not on branch $branch"
         elif ! git -C "$dir" remote get-url origin 2>/dev/null | grep -qF "${url%.git}"; then
             check_fail "$label: $dir origin is not $url"
@@ -722,8 +823,11 @@ preflight_checks() {
 cmd_preflight() { preflight_checks preflight; }
 
 # ------------------------------------------------------------------ stage ---
-staging_src() { printf '%s/staging/src-%s\n' "$UPGRADE_ROOT" "${AC_CORE_REV:0:12}"; }
-stage_env() { printf '%s/staging/stage-%s.env\n' "$UPGRADE_ROOT" "${AC_CORE_REV:0:12}"; }
+# staging_src_for ID — the staging checkout of the build ID (build_id, or the
+# suffix of a recorded CANDIDATE_TAG): one helper for stage and finalize.
+staging_src_for() { printf '%s/staging/src-%s\n' "$UPGRADE_ROOT" "$1"; }
+staging_src() { staging_src_for "$BUILD_ID"; }
+stage_env() { printf '%s/staging/stage-%s.env\n' "$UPGRADE_ROOT" "$BUILD_ID"; }
 
 stage_get() { file_get "$(stage_env)" "$1"; }
 
@@ -733,14 +837,17 @@ file_get() {
 }
 
 # build_inputs — what a stage builds the candidate from, one KEY=VALUE per
-# line: the four pinned revisions, the client-data pin, the versions file,
-# every local patch and every SQL patch (the pre-db-import SQL the rehearsal
-# and the cutover run before db-import). The module revisions and patches are
-# not in the candidate tag (core SHA only), so this, not the tag, identifies
-# the build — and a rehearsal is only valid for the SQL it ran.
+# line: every pinned revision (upstream_repo_specs order), the client-data pin,
+# the versions file, every local patch and every SQL patch (the pre-db-import
+# SQL the rehearsal and the cutover run before db-import). The patches are not
+# in the candidate tag (revisions only), so this, not the tag, identifies the
+# build — and a rehearsal is only valid for the SQL it ran.
 build_inputs() {
-    printf 'AC_CORE_REV=%s\nMOD_PLAYERBOTS_REV=%s\nMOD_AHBOT_REV=%s\nMOD_IP_REV=%s\nCLIENT_DATA_VERSION=%s\n' \
-        "$AC_CORE_REV" "$MOD_PLAYERBOTS_REV" "$MOD_AHBOT_REV" "$MOD_IP_REV" "$CLIENT_DATA_VERSION"
+    local label rel url branch rev
+    while IFS='|' read -r label rel url branch rev <&3; do
+        printf '%s=%s\n' "$(spec_rev_key "$label")" "$rev"
+    done 3< <(upstream_repo_specs)
+    printf 'CLIENT_DATA_VERSION=%s\n' "$CLIENT_DATA_VERSION"
     printf 'VERSIONS_SHA256=%s\n' "$(sha256sum < "$VERSIONS_FILE" | cut -d' ' -f1)"
     printf 'PATCHES_SHA256=%s\n' "$(patch_listing | sha256sum | cut -d' ' -f1)"
     printf 'SQL_PATCHES_SHA256=%s\n' "$(sql_patch_listing | sha256sum | cut -d' ' -f1)"
@@ -785,8 +892,12 @@ cmd_stage() {
         fi
         log "  $label at ${rev:0:12}"
         # Fetch the pinned commit into the live checkout too (objects only; the
-        # working tree is untouched), so cutover needs no network.
-        if ! git -C "$STACK_DIR/$rel" cat-file -e "${rev}^{commit}" 2>/dev/null; then
+        # working tree is untouched), so cutover needs no network. A module the
+        # live stack has not got yet is never created here: the cutover clones
+        # it from this staging checkout.
+        if live_absent "$label" "$rel"; then
+            log "  $label is not in the live stack yet; the cutover clones it from $src/$rel"
+        elif ! git -C "$STACK_DIR/$rel" cat-file -e "${rev}^{commit}" 2>/dev/null; then
             run git -C "$STACK_DIR/$rel" fetch -q --depth 1 origin "$rev"
         fi
     done 3< <(upstream_repo_specs)
@@ -808,7 +919,19 @@ cmd_stage() {
     else
         (cd "$src" && DOCKER_IMAGE_TAG="$CANDIDATE_TAG" DOCKER_USER_ID="${uid:-1000}" DOCKER_GROUP_ID="${gid:-1000}" \
             docker compose -p azerothcore-upgrade-build -f docker-compose.yml build "${BUILD_SERVICES[@]}") \
-            2>&1 | tee "$UPGRADE_ROOT/staging/build-${AC_CORE_REV:0:12}.log"
+            2>&1 | tee "$UPGRADE_ROOT/staging/build-${BUILD_ID}.log"
+    fi
+    # mod-ollama-chat enables HTTPS only when CMake finds OpenSSL; without it no
+    # request can reach the provider. The built binary's linkage is the proof
+    # (a cached build may not print the module's "OpenSSL found" line again).
+    if has_spec mod-ollama-chat; then
+        log "Checking that the candidate worldserver links OpenSSL (mod-ollama-chat needs HTTPS)"
+        # The $(...) expands in the container's shell, not here.
+        # shellcheck disable=SC2016
+        if ! run docker run --rm --network none --entrypoint sh "acore/ac-wotlk-worldserver:${CANDIDATE_TAG}" \
+                -c 'ldd "$(command -v worldserver || echo /azerothcore/env/dist/bin/worldserver)" | grep -q libssl'; then
+            die "the candidate worldserver (acore/ac-wotlk-worldserver:${CANDIDATE_TAG}) does not link libssl: mod-ollama-chat would have no HTTPS support. Check the build log $UPGRADE_ROOT/staging/build-${BUILD_ID}.log for OpenSSL; nothing was staged"
+        fi
     fi
 
     vol="$(client_data_volume)"
@@ -1009,17 +1132,14 @@ assert_rehearsal_isolated() {
 rehearsal_env() {
     local out="$1" password="$2" src
     src="$(staging_src)"
+    validate_against_args "$src"
     cp "$STACK_DIR/docker-compose.override.yml" "$REH_WORK/override.yml"
     cp "$STACK_DIR/docker-compose.admin.yml" "$REH_WORK/admin.yml" 2>/dev/null || printf 'services: {}\n' > "$REH_WORK/admin.yml"
     # The same override migration as the cutover's switch_config.
     "$SCRIPT_DIR/ensure-override-blocks.sh" --override "$REH_WORK/override.yml" \
         --backup-dir "$REH_WORK/pre-override" --logging >/dev/null
     "$SCRIPT_DIR/migrate-ac-env.sh" --override "$REH_WORK/override.yml" --admin "$REH_WORK/admin.yml" \
-        --backup-dir "$REH_WORK/pre-migrate" ${PIN_ARGS[@]+"${PIN_ARGS[@]}"} \
-        --validate-against "$src/src/server/apps/worldserver/worldserver.conf.dist" \
-        --validate-against "$src/modules/mod-playerbots/conf/playerbots.conf.dist" \
-        --validate-against "$src/modules/mod-individual-progression/conf/individualProgression.conf.dist" \
-        --validate-against "$src/modules/mod-ah-bot-plus/conf/mod_ahbot.conf.dist" >/dev/null
+        --backup-dir "$REH_WORK/pre-migrate" ${PIN_ARGS[@]+"${PIN_ARGS[@]}"} "${VALIDATE_ARGS[@]}" >/dev/null
     # The render holds the live database password: owner-only, and the reader
     # below deletes it.
     (umask 077 && cd "$src" && docker compose --env-file "$STACK_DIR/.env" -f docker-compose.yml \
@@ -1307,7 +1427,7 @@ refuse_realm_started_since_stop() {
 
 cmd_cutover() {
     local ts src label rel url branch rev svc vol scale archive key target_vol pin name recorded
-    local problem code oom live_cmp live_note
+    local problem code oom live_cmp live_note clone_src
     load_versions
     if [ -n "$STATE_DIR" ]; then
         resolve_state_dir
@@ -1393,7 +1513,13 @@ cmd_cutover() {
         state_set STAGING_SRC "$(stage_get STAGING_SRC | grep . || staging_src)"
         state_set BUILD_FINGERPRINT "$(stage_get BUILD_FINGERPRINT)"
         while IFS='|' read -r label rel url branch rev <&3; do
-            state_set "OLD_REV_${label//-/_}" "$(git -C "$STACK_DIR/$rel" rev-parse HEAD)"
+            # A module the live stack has not got yet: switch_code clones it and
+            # rollback removes it again.
+            if live_absent "$label" "$rel"; then
+                state_set "OLD_REV_${label//-/_}" absent
+            else
+                state_set "OLD_REV_${label//-/_}" "$(git -C "$STACK_DIR/$rel" rev-parse HEAD)"
+            fi
             state_set "PIN_REV_${label//-/_}" "$rev"
         done 3< <(upstream_repo_specs)
         for svc in "${IMAGES[@]}"; do
@@ -1492,6 +1618,10 @@ cmd_cutover() {
             run docker tag "acore/ac-wotlk-${svc}:$(env_value DOCKER_IMAGE_TAG)" "acore/ac-wotlk-${svc}:preupgrade-$ts"
         done
         while IFS='|' read -r label rel url branch rev <&3; do
+            # Nothing to tag or diff for a module this cutover adds.
+            if [ "$(state_get "OLD_REV_${label//-/_}")" = absent ] || live_absent "$label" "$rel"; then
+                continue
+            fi
             run git -C "$STACK_DIR/$rel" tag -f "preupgrade-$ts" HEAD
             if [ "$DRY_RUN" != true ]; then
                 git -C "$STACK_DIR/$rel" diff > "$STATE_DIR/patches-live/${label}.diff"
@@ -1506,7 +1636,18 @@ cmd_cutover() {
         # (re)started worldserver applies: rollback must restore the databases.
         mark_started SWITCH_CODE_STARTED
         while IFS='|' read -r label rel url branch rev <&3; do
-            if [ "$label" != core ]; then run git -C "$STACK_DIR/$rel" checkout -q -- .; fi
+            if live_absent "$label" "$rel"; then
+                # Added module: clone it from the staging checkout (which holds
+                # the pinned commit), never from the network; checkout_pinned_rev
+                # then finds the commit locally. The origin is the real URL.
+                clone_src="$(state_get STAGING_SRC)"
+                clone_src="${clone_src:-$src}"
+                log "  $label: cloning from the staging checkout $clone_src/$rel"
+                run git clone -q --no-hardlinks "$clone_src/$rel" "$STACK_DIR/$rel"
+                run git -C "$STACK_DIR/$rel" remote set-url origin "$url"
+            elif [ "$label" != core ]; then
+                run git -C "$STACK_DIR/$rel" checkout -q -- .
+            fi
             if [ "$DRY_RUN" = true ]; then
                 run checkout_pinned_rev "$STACK_DIR/$rel" "$url" "$branch" "$rev"
             else
@@ -1526,12 +1667,9 @@ cmd_cutover() {
         # Docker log cap (+ ac-database stop grace period): idempotent, so a
         # resumed step changes nothing; preflight already ran its --check.
         run "$SCRIPT_DIR/ensure-override-blocks.sh" --stack-dir "$STACK_DIR" --backup-dir "$STATE_DIR/pre-override" --logging
+        validate_against_args "$STACK_DIR"
         run "$SCRIPT_DIR/migrate-ac-env.sh" --stack-dir "$STACK_DIR" --backup-dir "$STATE_DIR/pre-migrate" \
-            ${PIN_ARGS[@]+"${PIN_ARGS[@]}"} \
-            --validate-against "$STACK_DIR/src/server/apps/worldserver/worldserver.conf.dist" \
-            --validate-against "$STACK_DIR/modules/mod-playerbots/conf/playerbots.conf.dist" \
-            --validate-against "$STACK_DIR/modules/mod-individual-progression/conf/individualProgression.conf.dist" \
-            --validate-against "$STACK_DIR/modules/mod-ah-bot-plus/conf/mod_ahbot.conf.dist"
+            ${PIN_ARGS[@]+"${PIN_ARGS[@]}"} "${VALIDATE_ARGS[@]}"
         mark_done switch_config
     fi
 
@@ -1697,7 +1835,15 @@ rollback_preconditions() {
     local ts="$1" label rel url branch rev svc vol problem old hits fails=0
     while IFS='|' read -r label rel url branch rev <&3; do
         old="$(state_get "OLD_REV_${label//-/_}")"
-        [ -n "$old" ] || die "no recorded pre-upgrade revision for $label in $STATE_DIR"
+        [ -n "$old" ] || die "no recorded pre-upgrade revision for $label in $STATE_DIR (a cutover recorded by tooling that did not pin $label? roll it back with the tooling revision it started with)"
+        if [ "$old" = absent ]; then
+            # The cutover added this module: rollback removes it again, only
+            # ever through the exact literal path $STACK_DIR/modules/<name>.
+            if ! addable_module "$label" || ! added_module_path "$rel" >/dev/null; then
+                die "$label was recorded as absent before the cutover, but $STACK_DIR/$rel is not a removable module dir (a symlink, or not modules/<name>); fix it by hand. Nothing was changed."
+            fi
+            continue
+        fi
         # The checkout back to the old revision must not fail (or overwrite a
         # local file) after the realm is stopped: prove it first.
         if ! hits="$(live_switch_collisions "$STACK_DIR/$rel" "$old")"; then
@@ -1817,6 +1963,44 @@ rollback_verify() {
     log "Rollback complete. The repository checkout still holds the new tooling: check out ${PREVIOUS_REPO_REV:-$(state_get PREVIOUS_REPO_REV)} before using the installer or redeploy scripts."
 }
 
+# remove_added_module LABEL REL — undo switch_code's clone of a module that was
+# absent before the cutover (OLD_REV_<label>=absent): keep any working-tree
+# edits in patches-rollback/, then remove exactly $STACK_DIR/modules/<name>.
+# A dir that switch_code never started on is not the cutover's: left alone.
+remove_added_module() {
+    local label="$1" rel="$2" path
+    path="$(added_module_path "$rel")" || die "refusing to remove $STACK_DIR/$rel (not a plain modules/<name> dir)"
+    if [ ! -e "$path" ]; then
+        log "  $label: not installed before the cutover and not present now"
+        return 0
+    fi
+    if ! step_done switch_code && ! started SWITCH_CODE_STARTED; then
+        echo "WARNING: $path exists although the cutover never switched code; it was not created by this cutover and is left as it is." >&2
+        return 0
+    fi
+    if [ -e "$path/.git" ]; then save_rollback_diff "$label" "$path"; fi
+    log "  $label: removing $path (it was not installed before the cutover)"
+    run rm -rf -- "$path"
+}
+
+# remove_added_module_confs — refresh_module_confs seeded <name>.conf(.dist)
+# for every module the cutover added; restoring the configs copy (cp -a) does
+# not delete them. Remove each one the pre-cutover copy (snapshot_state) does
+# not hold. Called only after that copy was restored.
+remove_added_module_confs() {
+    local spec module name f
+    for spec in "${MODULE_CONFS[@]}"; do
+        module="${spec%%:*}"; name="${spec#*:}"
+        [ "$(state_get "OLD_REV_${module//-/_}")" = absent ] || continue
+        for f in "$name.conf" "$name.conf.dist"; do
+            if [ -e "$STACK_DIR/configs/modules/$f" ] && [ ! -e "$STATE_DIR/configs/modules/$f" ]; then
+                log "  removing configs/modules/$f (seeded by the cutover for $module)"
+                run rm -f -- "$STACK_DIR/configs/modules/$f"
+            fi
+        done
+    done
+}
+
 cmd_rollback() {
     local ts label rel url branch rev old svc vol archive tag rollback_vol scale admin_was_up name f problem
     resolve_state_dir
@@ -1883,6 +2067,10 @@ cmd_rollback() {
     log "Restoring source checkouts"
     while IFS='|' read -r label rel url branch rev <&3; do
         old="$(state_get "OLD_REV_${label//-/_}")"
+        if [ "$old" = absent ]; then
+            remove_added_module "$label" "$rel"
+            continue
+        fi
         # Tracked changes (core and modules) are discarded only once
         # snapshot_state saved them (patches-live/); before that the code was
         # never switched.
@@ -1910,6 +2098,7 @@ cmd_rollback() {
             if [ "$DRY_RUN" = true ]; then run cat "$STATE_DIR/docker-compose.admin.yml"; else cat "$STATE_DIR/docker-compose.admin.yml" > "$STACK_DIR/docker-compose.admin.yml"; fi
         fi
         run cp -a "$STATE_DIR/configs/." "$STACK_DIR/configs/"
+        remove_added_module_confs
         for name in "${ETC_CONFS[@]}"; do
             for f in "$STATE_DIR/etc/$name.conf" "$STATE_DIR/etc/$name.conf.dist"; do
                 if [ -f "$f" ]; then run cp -p "$f" "$STACK_DIR/env/dist/etc/"; fi
@@ -2009,13 +2198,19 @@ cmd_finalize() {
         if [ -n "$vol" ] && docker volume inspect "$vol" >/dev/null 2>&1; then run docker volume rm "$vol"; fi
     done
     while IFS='|' read -r label rel url branch rev <&3; do
+        # A module the cutover added has no pre-upgrade tag (and a cutover
+        # recorded by older tooling may not know the label at all).
+        [ "$(state_get "OLD_REV_${label//-/_}")" = absent ] && continue
+        [ -e "$STACK_DIR/$rel" ] || continue
         run git -C "$STACK_DIR/$rel" tag -d "preupgrade-$ts" || true
     done 3< <(upstream_repo_specs)
     # The staging tree this cutover used, never one derived from the current
-    # pins (they may have moved on); only ever inside the staging root.
+    # pins (they may have moved on); only ever inside the staging root. A
+    # cutover recorded before STAGING_SRC existed names it by its tag's suffix
+    # (core12 then, build_id now: the tag and the tree always share it).
     staging="$(state_get STAGING_SRC)"
     if [ -z "$staging" ] && [ -n "$(state_get CANDIDATE_TAG)" ]; then
-        staging="$UPGRADE_ROOT/staging/src-$(state_get CANDIDATE_TAG | sed 's/^upgrade-//')"
+        staging="$(staging_src_for "$(state_get CANDIDATE_TAG | sed 's/^upgrade-//')")"
     fi
     case "$staging" in
         */..|*/../*) ;;
@@ -2029,8 +2224,12 @@ cmd_finalize() {
 }
 
 cmd_status() {
+    local label rel url branch rev pinned=""
     load_versions
-    echo "Pinned: core ${AC_CORE_REV:0:12}, playerbots ${MOD_PLAYERBOTS_REV:0:12}, client data ${CLIENT_DATA_VERSION}"
+    while IFS='|' read -r label rel url branch rev <&3; do
+        pinned+="${label} ${rev:0:12}, "
+    done 3< <(upstream_repo_specs)
+    echo "Pinned: ${pinned}client data ${CLIENT_DATA_VERSION} (candidate ${CANDIDATE_TAG})"
     if [ -f "$(stage_env)" ]; then echo "Stage:  $(stage_env)"; else echo "Stage:  none"; fi
     echo "Rehearsal: $(grep -s '^REHEARSAL_OK=' "$UPGRADE_ROOT/rehearsal-latest/result.env" >/dev/null && readlink -f "$UPGRADE_ROOT/rehearsal-latest" || echo none)"
     if [ -L "$UPGRADE_ROOT/current" ]; then

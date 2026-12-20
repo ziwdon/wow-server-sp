@@ -67,7 +67,33 @@ def _repo(path: Path, branch: str, origin: str) -> str:
     return _git("rev-parse", "HEAD", cwd=path)
 
 
-def _fixture(tmp_path: Path):
+OC_ORIGIN = "https://example.invalid/mod-ollama-chat.git"
+# The upstream-versions.env keys of the pinned revisions, in upstream_repo_specs order.
+REV_KEYS = ("AC_CORE_REV", "MOD_PLAYERBOTS_REV", "MOD_AHBOT_REV", "MOD_IP_REV", "MOD_OLLAMA_CHAT_REV")
+# Module -> conf name, as MODULE_CONFS lists them.
+MODULE_DISTS = (("mod-playerbots", "playerbots"), ("mod-ah-bot-plus", "mod_ahbot"),
+                ("mod-individual-progression", "individualProgression"), ("mod-ollama-chat", "mod_ollama_chat"))
+
+
+def _versions(tools: Path) -> dict:
+    text = (tools / "upstream-versions.env").read_text()
+    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line and not line.startswith("#"))
+
+
+def _build_id(tools: Path) -> str:
+    """The build id upgrade-azerothcore.sh derives from the pinned revisions: the first
+    12 hex of sha256 over every *_REV in spec order, each newline-terminated. It names
+    the candidate tag (upgrade-<id>), the staging checkout (src-<id>), stage-<id>.env
+    and build-<id>.log."""
+    versions = _versions(tools)
+    return hashlib.sha256("".join(versions[key] + "\n" for key in REV_KEYS).encode()).hexdigest()[:12]
+
+
+def _fixture(tmp_path: Path, ollama: str = "live"):
+    """ollama="live": a five-repo stack (mod-ollama-chat checked out at its pin).
+    ollama="absent": a four-repo stack, the state between deploying the five-repo
+    tooling and the cutover that adds mod-ollama-chat; its upstream lives at
+    tmp_path/upstream/mod-ollama-chat and the previous tooling commit does not pin it."""
     tools = tmp_path / "repo" / "scripts"
     shutil.copytree(SCRIPTS_DIR, tools, ignore=shutil.ignore_patterns("tests", "__pycache__"))
     for name in ("upgrade-azerothcore.sh", "restore-drill.sh"):
@@ -82,6 +108,8 @@ def _fixture(tmp_path: Path):
     revs = {"core": core}
     for module in ("mod-playerbots", "mod-ah-bot-plus", "mod-individual-progression"):
         revs[module] = _repo(stack / "modules" / module, "master", f"https://example.invalid/{module}.git")
+    oc_dir = stack / "modules" / "mod-ollama-chat" if ollama == "live" else tmp_path / "upstream" / "mod-ollama-chat"
+    revs["mod-ollama-chat"] = _repo(oc_dir, "main", OC_ORIGIN)
     (stack / ".env").write_text("COMPOSE_PROJECT_NAME=azerothcore\nDOCKER_IMAGE_TAG=playerbot-local\n"
                                 "DOCKER_USER_ID=1000\nDOCKER_GROUP_ID=1000\n")
     (stack / "docker-compose.override.yml").write_text(LIVE_OVERRIDE)
@@ -91,13 +119,15 @@ def _fixture(tmp_path: Path):
     for name in ("worldserver", "authserver", "dbimport"):
         for suffix in (".conf", ".conf.dist"):
             (stack / "env/dist/etc" / f"{name}{suffix}").write_text(f"{name} = 1\n")
-    for name in ("playerbots", "individualProgression"):
+    for name in ("playerbots", "individualProgression") + (("mod_ollama_chat",) if ollama == "live" else ()):
         for suffix in (".conf", ".conf.dist"):
             (stack / "configs/modules" / f"{name}{suffix}").write_text(f"{name}.X = 1\n")
     (stack / "configs/modules/mod_ahbot.conf.dist").write_text("A = 1\nAuctionHouseBot.GUIDs = 0\n")
     (stack / "configs/modules/mod_ahbot.conf").write_text("A = 1\n\nAuctionHouseBot.GUIDs = 2501\n")
     shutil.copy(tools / "backup.sh", stack / "backup.sh")
 
+    oc_lines = ("MOD_OLLAMA_CHAT_REPO=https://example.invalid/mod-ollama-chat.git\nMOD_OLLAMA_CHAT_BRANCH=main\n"
+                f"MOD_OLLAMA_CHAT_REV={revs['mod-ollama-chat']}\n")
     (tools / "upstream-versions.env").write_text("".join([
         "AC_CORE_REPO=https://example.invalid/core.git\nAC_CORE_BRANCH=Playerbot\n",
         f"AC_CORE_REV={revs['core']}\n",
@@ -106,7 +136,9 @@ def _fixture(tmp_path: Path):
         "MOD_AHBOT_REPO=https://example.invalid/mod-ah-bot-plus.git\nMOD_AHBOT_BRANCH=master\n",
         f"MOD_AHBOT_REV={revs['mod-ah-bot-plus']}\n",
         "MOD_IP_REPO=https://example.invalid/mod-individual-progression.git\nMOD_IP_BRANCH=master\n",
-        f"MOD_IP_REV={revs['mod-individual-progression']}\nCLIENT_DATA_VERSION=v20.0\n",
+        f"MOD_IP_REV={revs['mod-individual-progression']}\n",
+        oc_lines if ollama == "live" else "",
+        "CLIENT_DATA_VERSION=v20.0\n",
     ]))
     # The previous tooling commit pins exactly the live checkouts, as the
     # tooling the stack was installed with would (preflight compares the two).
@@ -114,6 +146,10 @@ def _fixture(tmp_path: Path):
     _git("add", ".", cwd=tmp_path / "repo")
     _git("commit", "-qm", "tooling", cwd=tmp_path / "repo")
     previous = _git("rev-parse", "HEAD", cwd=tmp_path / "repo")
+    if ollama != "live":
+        # The new tooling pins mod-ollama-chat; the tooling the stack was installed with did not.
+        versions = (tools / "upstream-versions.env").read_text()
+        (tools / "upstream-versions.env").write_text(versions.replace("CLIENT_DATA_VERSION=", oc_lines + "CLIENT_DATA_VERSION="))
 
     bind = tmp_path / "bin"
     bind.mkdir()
@@ -201,8 +237,8 @@ def test_cutover_refuses_without_a_passing_rehearsal(tmp_path):
     tools, stack, bind, previous = _fixture(tmp_path)
     work = tmp_path / "work" / "staging"
     work.mkdir(parents=True)
-    core12 = _git("rev-parse", "--short=12", "HEAD", cwd=stack)
-    (work / f"stage-{core12}.env").write_text("".join(
+    build = _build_id(tools)
+    (work / f"stage-{build}.env").write_text("".join(
         f"CANDIDATE_ID_{svc}=sha256:abc\n" for svc in ("worldserver", "authserver", "db_import", "client_data")))
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes")
     assert r.returncode == 1
@@ -243,7 +279,8 @@ def test_finalize_refuses_an_incomplete_cutover(tmp_path):
 
 LABELS = {"core": ".", "mod_playerbots": "modules/mod-playerbots",
           "mod_ah_bot_plus": "modules/mod-ah-bot-plus",
-          "mod_individual_progression": "modules/mod-individual-progression"}
+          "mod_individual_progression": "modules/mod-individual-progression",
+          "mod_ollama_chat": "modules/mod-ollama-chat"}
 STEPS = ("snapshot_tooling", "stop", "backup", "snapshot_state", "switch_code", "switch_config",
          "switch_client_data", "switch_images", "boot", "verify", "admin")
 
@@ -340,6 +377,7 @@ case "$*" in
       *) { echo "== docker $*"; cat; } >> "${UPGRADE_CALLS}.sql"; [ -z "${FAKE_SQL_FAIL:-}" ] || exit 1 ;;
     esac ;;
   "image inspect "*) echo sha256:abc ;;
+  "run --rm --network none --entrypoint sh acore/ac-wotlk-worldserver:"*) [ -z "${FAKE_NO_LIBSSL:-}" ] || exit 1 ;;
   "run --rm --network none --user 0 -v "*":/src:ro -v "*":/dst "*)
     dst="${args#*:/src:ro -v }"; echo "${dst%%:/dst *}" >> "$copied" ;;
   "run --rm --network none --user 0 -v "*":/d:ro --entrypoint sh "*)
@@ -366,12 +404,12 @@ exit 0
 """)
 
 
-def _addendum_fixture(tmp_path: Path):
+def _addendum_fixture(tmp_path: Path, ollama: str = "live"):
     """The plan fixture plus cp (rollback restores file copies), a logging sync
     stub (state markers are flushed), the richer docker stub and a logging
     backup.sh stub (deployed and repository copy, so preflight still matches)
     that writes a pre-rollback archive (FAKE_BACKUP_FAIL makes it fail)."""
-    tools, stack, bind, previous = _fixture(tmp_path)
+    tools, stack, bind, previous = _fixture(tmp_path, ollama)
     _tool(bind, "cp")
     _stub_script(bind / "sync", "sync")
     _stub_docker(bind)
@@ -394,10 +432,13 @@ def _cutover_state(tmp_path: Path, stack: Path, steps: tuple, archive=None, pins
     state = tmp_path / "work" / "cutover-x"
     for sub in ("configs", "etc", "logs", "patches-live", "admin-stack"):
         (state / sub).mkdir(parents=True, exist_ok=True)
-    candidate = f"upgrade-{_git('rev-parse', 'HEAD', cwd=stack)[:12]}"  # the fixture pins the stack HEADs
+    tools = tmp_path / "repo" / "scripts"
+    candidate = f"upgrade-{_build_id(tools)}"
     lines = ["TS=x", f"CANDIDATE_TAG={candidate}", "PREVIOUS_REPO_REV=prev"]
-    lines += [f"OLD_REV_{label}={_git('rev-parse', 'HEAD', cwd=stack / rel)}" for label, rel in LABELS.items()]
-    lines += [f"PIN_REV_{label}={_git('rev-parse', 'HEAD', cwd=stack / rel)}" for label, rel in LABELS.items()]
+    # OLD_REV: the live HEAD, or "absent" for a module the cutover adds; PIN_REV: the pin.
+    lines += [f"OLD_REV_{label}={_git('rev-parse', 'HEAD', cwd=stack / rel) if (stack / rel).exists() else 'absent'}"
+              for label, rel in LABELS.items()]
+    lines += [f"PIN_REV_{label}={_versions(tools)[key]}" for (label, rel), key in zip(LABELS.items(), REV_KEYS)]
     lines += [f"CANDIDATE_ID_{svc}=sha256:abc" for svc in ("worldserver", "authserver", "db_import", "client_data")]
     lines += [f"PIN={pin}" for pin in pins]
     if "snapshot_tooling" in steps:
@@ -692,8 +733,8 @@ def test_stage_refuses_when_a_local_file_collides_with_a_pinned_path(tmp_path):
     pinned = _commit_beside_head(module, "new.txt", "upstream\n", tmp_path)
     _pin(tools, "MOD_IP_REV", pinned)
     # An already-prepared staging checkout keeps the test offline.
-    core12 = _git("rev-parse", "--short=12", "HEAD", cwd=stack)
-    shutil.copytree(stack, tmp_path / "work" / "staging" / f"src-{core12}", symlinks=True)
+    build = _build_id(tools)
+    shutil.copytree(stack, tmp_path / "work" / "staging" / f"src-{build}", symlinks=True)
     (module / "new.txt").write_text("operator's local file\n")
     r = _run(tmp_path, tools, stack, bind, "stage")
     out = r.stdout + r.stderr
@@ -713,7 +754,7 @@ def test_cutover_reports_nested_module_checkouts_only_when_the_pinned_core_track
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
     pinned = _commit_beside_head(stack, pinned_path, "upstream\n", tmp_path)
     _pin(tools, "AC_CORE_REV", pinned)
-    _stage_env(tmp_path, tools, pinned)
+    _stage_env(tmp_path, tools)
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes",
              "--skip-rehearsal", "--dry-run")
     assert not any(m in _calls(tmp_path) for m in MUTATING)
@@ -733,8 +774,8 @@ def test_stage_reports_an_ignored_local_file_at_a_pinned_path_as_overwritten(tmp
     module = stack / "modules/mod-ah-bot-plus"
     pinned = _commit_beside_head(module, "conf/local.log", "upstream\n", tmp_path)
     _pin(tools, "MOD_AHBOT_REV", pinned)
-    core12 = _git("rev-parse", "--short=12", "HEAD", cwd=stack)
-    shutil.copytree(stack, tmp_path / "work" / "staging" / f"src-{core12}", symlinks=True)
+    build = _build_id(tools)
+    shutil.copytree(stack, tmp_path / "work" / "staging" / f"src-{build}", symlinks=True)
     (module / ".git/info/exclude").write_text("*.log\n")
     (module / "conf").mkdir()
     (module / "conf/local.log").write_text("operator's local file\n")
@@ -830,7 +871,7 @@ def test_i4_fresh_cutover_records_its_pins_revisions_and_candidate_ids(tmp_path)
         _stub_script(path, "backup.sh")
     (tmp_path / "admin").mkdir()
     (tmp_path / "admin/docker-compose.yml").write_text("services: {}\n")
-    _stage_env(tmp_path, tools, _git("rev-parse", "HEAD", cwd=stack))
+    _stage_env(tmp_path, tools)
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes",
              "--skip-rehearsal", "--pin", "AC_DUNGEON_FINDER_OPTIONS_MASK=5",
              "--pin", "AC_INDIVIDUAL_PROGRESSION_ENFORCE_GROUP_RULES=1")
@@ -853,8 +894,7 @@ def test_i4_resumed_cutover_replays_the_recorded_pins_and_refuses_different_ones
     _stopped(tmp_path, "ac-worldserver", "ac-authserver")
     _stub_script(bind / "rm", "rm")
     _stub_script(tools / "migrate-ac-env.sh", "migrate-ac-env.sh", rc=1)  # record argv, stop there
-    for module, name in (("mod-playerbots", "playerbots"), ("mod-ah-bot-plus", "mod_ahbot"),
-                         ("mod-individual-progression", "individualProgression")):
+    for module, name in MODULE_DISTS:
         (stack / "modules" / module / "conf").mkdir()
         (stack / "modules" / module / "conf" / f"{name}.conf.dist").write_text(f"{name}.X = 1\n")
     state = _cutover_state(tmp_path, stack, _before("switch_config"), pins=pins, ADMIN_WAS_RUNNING="true")
@@ -1065,8 +1105,8 @@ def test_n3_rollback_refuses_a_rollback_volume_without_the_recorded_version(tmp_
 def test_n3_stage_refuses_a_client_data_switch_when_the_live_version_is_unreadable(tmp_path):
     tools, stack, bind, _ = _addendum_fixture(tmp_path)
     _stub_script(tools / "apply-local-patches.sh", "apply-local-patches.sh")
-    core12 = _git("rev-parse", "--short=12", "HEAD", cwd=stack)
-    staging = tmp_path / "work" / "staging" / f"src-{core12}"
+    build = _build_id(tools)
+    staging = tmp_path / "work" / "staging" / f"src-{build}"
     shutil.copytree(stack, staging, symlinks=True)
     (staging / "modules/mod-ah-bot-plus/conf").mkdir()
     shutil.copy(stack / "configs/modules/mod_ahbot.conf.dist", staging / "modules/mod-ah-bot-plus/conf")
@@ -1109,8 +1149,7 @@ def _build_inputs(tools: Path) -> str:
     versions_file = tools / "upstream-versions.env"
     versions = dict(line.split("=", 1) for line in versions_file.read_text().splitlines()
                     if "=" in line and not line.startswith("#"))
-    listing = "".join(f"{key}={versions[key]}\n" for key in (
-        "AC_CORE_REV", "MOD_PLAYERBOTS_REV", "MOD_AHBOT_REV", "MOD_IP_REV", "CLIENT_DATA_VERSION"))
+    listing = "".join(f"{key}={versions[key]}\n" for key in (*REV_KEYS, "CLIENT_DATA_VERSION"))
     listing += f"VERSIONS_SHA256={hashlib.sha256(versions_file.read_bytes()).hexdigest()}\n"
     patches = tools / "patches"
     patch_lines = "".join(
@@ -1130,15 +1169,16 @@ def _fingerprint(tools: Path) -> str:
     return hashlib.sha256(_build_inputs(tools).encode()).hexdigest()
 
 
-def _stage_env(tmp_path: Path, tools: Path, core_rev: str, fingerprint=None, **facts) -> Path:
+def _stage_env(tmp_path: Path, tools: Path, fingerprint=None, **facts) -> Path:
     """The stage env `stage` leaves for the currently pinned versions."""
     staging = tmp_path / "work" / "staging"
     staging.mkdir(parents=True, exist_ok=True)
-    lines = [f"CANDIDATE_TAG=upgrade-{core_rev[:12]}", f"STAGING_SRC={staging / ('src-' + core_rev[:12])}",
+    build = _build_id(tools)
+    lines = [f"CANDIDATE_TAG=upgrade-{build}", f"STAGING_SRC={staging / ('src-' + build)}",
              f"BUILD_FINGERPRINT={_fingerprint(tools) if fingerprint is None else fingerprint}"]
     lines += [f"CANDIDATE_ID_{svc}=sha256:abc" for svc in STAGE_SVCS]
     lines += [f"{key}={value}" for key, value in facts.items()]
-    path = staging / f"stage-{core_rev[:12]}.env"
+    path = staging / f"stage-{build}.env"
     path.write_text("\n".join(lines) + "\n")
     return path
 
@@ -1161,14 +1201,15 @@ def _rehearse_fixture(tmp_path: Path, admin_extra: dict | None = None):
     """A stage plus the staging tree, overlays and stubs a rehearsal reads."""
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
     core = _git("rev-parse", "HEAD", cwd=stack)
-    _stage_env(tmp_path, tools, core)
-    src = tmp_path / "work" / "staging" / f"src-{core[:12]}"
+    _stage_env(tmp_path, tools)
+    src = tmp_path / "work" / "staging" / f"src-{_build_id(tools)}"
     (src / "conf/dist").mkdir(parents=True)
     (src / "conf/dist/env.ac").write_text(ENV_AC)
     dists = {"mod-playerbots": ("playerbots", "Playerbots.Enabled = 1\nPlayerbots.MinRandomBots = 500\n"
                                               "Playerbots.MaxRandomBots = 500\n"),
              "mod-individual-progression": ("individualProgression", "IndividualProgression.Enable = 1\n"),
-             "mod-ah-bot-plus": ("mod_ahbot", "A = 1\nAuctionHouseBot.GUIDs = 0\n")}
+             "mod-ah-bot-plus": ("mod_ahbot", "A = 1\nAuctionHouseBot.GUIDs = 0\n"),
+             "mod-ollama-chat": ("mod_ollama_chat", "OllamaChat.Enable = 0\n")}
     for module, (name, text) in dists.items():
         (src / "modules" / module / "conf").mkdir(parents=True)
         (src / "modules" / module / "conf" / f"{name}.conf.dist").write_text(text)
@@ -1235,8 +1276,8 @@ def _stage_fixture(tmp_path: Path):
     """A prepared staging checkout so `stage` stays offline (no clone, no fetch)."""
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
     _stub_script(tools / "apply-local-patches.sh", "apply-local-patches.sh")
-    core12 = _git("rev-parse", "--short=12", "HEAD", cwd=stack)
-    staging = tmp_path / "work" / "staging" / f"src-{core12}"
+    build = _build_id(tools)
+    staging = tmp_path / "work" / "staging" / f"src-{build}"
     shutil.copytree(stack, staging, symlinks=True)
     (staging / "modules/mod-ah-bot-plus/conf").mkdir()
     shutil.copy(stack / "configs/modules/mod_ahbot.conf.dist", staging / "modules/mod-ah-bot-plus/conf")
@@ -1253,8 +1294,8 @@ def test_f2_stage_recopies_a_rollback_volume_without_a_completion_marker(tmp_pat
     assert len(copies) == 1, copies
     assert f"-v {LIVE_VOL}:/src:ro" in copies[0]
     assert "find /dst -mindepth 1 -delete" in copies[0] and ".acup-complete" in copies[0]
-    core12 = _git("rev-parse", "--short=12", "HEAD", cwd=stack)
-    assert f"CLIENT_DATA_ROLLBACK_VOLUME={ROLLBACK_VOL}" in (staging.parent / f"stage-{core12}.env").read_text()
+    build = _build_id(tools)
+    assert f"CLIENT_DATA_ROLLBACK_VOLUME={ROLLBACK_VOL}" in (staging.parent / f"stage-{build}.env").read_text()
 
 
 def test_f2_stage_keeps_a_complete_rollback_copy(tmp_path):
@@ -1273,7 +1314,7 @@ def test_f2_stage_keeps_a_complete_rollback_copy(tmp_path):
 ])
 def test_f2_cutover_verifies_the_rollback_copy_before_confirming(tmp_path, env, reason):
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
-    _stage_env(tmp_path, tools, _git("rev-parse", "HEAD", cwd=stack), **CLIENT_FACTS)
+    _stage_env(tmp_path, tools, **CLIENT_FACTS)
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes",
              "--skip-rehearsal", **env)
     assert r.returncode == 1, r.stdout + r.stderr
@@ -1322,7 +1363,7 @@ def test_f2_rollback_refuses_a_rollback_volume_without_a_completion_marker(tmp_p
 
 def test_f8_dry_run_cutover_without_the_admin_stack_plans_no_admin_steps(tmp_path):
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
-    _stage_env(tmp_path, tools, _git("rev-parse", "HEAD", cwd=stack))
+    _stage_env(tmp_path, tools)
     assert not (tmp_path / "admin").exists()
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes",
              "--skip-rehearsal", "--dry-run")
@@ -1475,7 +1516,7 @@ def test_f16_resume_refuses_inside_the_nightly_backup_window(tmp_path):
 @pytest.mark.parametrize("minute, passes", [("149", True), ("150", False), ("224", False), ("225", True)])
 def test_f16_fresh_cutover_window_uses_the_clock_seam(tmp_path, minute, passes):
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
-    _stage_env(tmp_path, tools, _git("rev-parse", "HEAD", cwd=stack))
+    _stage_env(tmp_path, tools)
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes",
              "--skip-rehearsal", "--dry-run", UPGRADE_NOW_UTC_MIN=minute)
     assert (r.returncode == 0) == passes, r.stdout + r.stderr
@@ -1495,7 +1536,7 @@ def test_f20_a_command_reading_stdin_cannot_swallow_the_repository_list(tmp_path
         env={"PATH": str(bind), "HOME": str(tmp_path), "STACK_DIR": str(stack),
              "ADMIN_STACK_DIR": str(tmp_path / "admin"), "UPGRADE_ROOT": str(tmp_path / "work"),
              "UPGRADE_CALLS": str(tmp_path / "calls"), "MIN_FREE_GB": "0", **GIT_ENV})
-    for label in ("core", "mod-playerbots", "mod-ah-bot-plus", "mod-individual-progression"):
+    for label in ("core", "mod-playerbots", "mod-ah-bot-plus", "mod-individual-progression", "mod-ollama-chat"):
         assert f"[OK]   {label}: " in r.stdout, r.stdout
 
 
@@ -1509,11 +1550,11 @@ def test_f20_every_repository_spec_loop_reads_the_list_on_fd_3():
 
 # F3 -------------------------------------------------------------------------
 
-def _rehearsal_result(tmp_path: Path, tools: Path, core_rev: str, pins=(), **overrides) -> None:
+def _rehearsal_result(tmp_path: Path, tools: Path, pins=(), **overrides) -> None:
     """rehearsal-latest/result.env as a passing `rehearse` of the current stage writes it."""
     work = tmp_path / "work" / "rehearsal-x"
     work.mkdir(parents=True)
-    values = {"REHEARSAL_OK": "1", "CANDIDATE_TAG": f"upgrade-{core_rev[:12]}",
+    values = {"REHEARSAL_OK": "1", "CANDIDATE_TAG": f"upgrade-{_build_id(tools)}",
               "BUILD_FINGERPRINT": _fingerprint(tools),
               **{f"CANDIDATE_ID_{svc}": "sha256:abc" for svc in STAGE_SVCS}, **overrides}
     lines = [f"{key}={value}" for key, value in values.items()] + [f"PIN={pin}" for pin in sorted(pins)]
@@ -1525,8 +1566,8 @@ def test_f3_stage_records_what_the_candidate_was_built_from(tmp_path):
     tools, stack, bind, staging = _stage_fixture(tmp_path)
     r = _run(tmp_path, tools, stack, bind, "stage", **{f"FAKE_VERSION_{_key(TARGET_VOL)}": "v20.0"})
     assert r.returncode == 0, r.stdout + r.stderr
-    core12 = _git("rev-parse", "--short=12", "HEAD", cwd=stack)
-    text = (staging.parent / f"stage-{core12}.env").read_text()
+    build = _build_id(tools)
+    text = (staging.parent / f"stage-{build}.env").read_text()
     assert f"BUILD_FINGERPRINT={_fingerprint(tools)}\n" in text
     for line in _build_inputs(tools).splitlines():
         assert line + "\n" in text, line
@@ -1535,10 +1576,14 @@ def test_f3_stage_records_what_the_candidate_was_built_from(tmp_path):
 @pytest.mark.parametrize("change", ["module pin", "patch"])
 def test_f3_cutover_refuses_a_stage_built_from_other_pins_or_patches(tmp_path, change):
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
-    _stage_env(tmp_path, tools, _git("rev-parse", "HEAD", cwd=stack))
+    _stage_env(tmp_path, tools)
     if change == "module pin":
+        # A module pin changes the build id too: a stage env under the new id
+        # whose fingerprint is the old build's must still be refused.
+        old = _fingerprint(tools)
         module = stack / "modules/mod-playerbots"
         _pin(tools, "MOD_PLAYERBOTS_REV", _commit_beside_head(module, "hotfix.txt", "fix\n", tmp_path))
+        _stage_env(tmp_path, tools, fingerprint=old)
     else:
         patch = next((tools / "patches").rglob("*.patch"))
         patch.write_text(patch.read_text() + "\n")
@@ -1559,8 +1604,8 @@ def test_f3_cutover_refuses_a_stage_built_from_other_pins_or_patches(tmp_path, c
 def test_f3_cutover_refuses_a_rehearsal_of_another_build_or_pin_set(tmp_path, overrides, pins):
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
     core = _git("rev-parse", "HEAD", cwd=stack)
-    _stage_env(tmp_path, tools, core)
-    _rehearsal_result(tmp_path, tools, core, pins=pins, **overrides)
+    _stage_env(tmp_path, tools)
+    _rehearsal_result(tmp_path, tools, pins=pins, **overrides)
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes",
              "--pin", "AC_DUNGEON_FINDER_OPTIONS_MASK=5")
     assert r.returncode == 1
@@ -1571,9 +1616,9 @@ def test_f3_cutover_refuses_a_rehearsal_of_another_build_or_pin_set(tmp_path, ov
 def test_f3_cutover_accepts_the_rehearsal_of_the_staged_build_with_the_same_pins(tmp_path):
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
     core = _git("rev-parse", "HEAD", cwd=stack)
-    _stage_env(tmp_path, tools, core)
+    _stage_env(tmp_path, tools)
     pins = ("AC_INDIVIDUAL_PROGRESSION_ENFORCE_GROUP_RULES=1", "AC_DUNGEON_FINDER_OPTIONS_MASK=5")
-    _rehearsal_result(tmp_path, tools, core, pins=pins)
+    _rehearsal_result(tmp_path, tools, pins=pins)
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes", "--dry-run",
              *[arg for pin in pins for arg in ("--pin", pin)])
     assert r.returncode == 0, r.stdout + r.stderr
@@ -1606,13 +1651,13 @@ def test_f3_rehearsal_refuses_a_stage_built_from_other_pins(tmp_path):
 def test_f3_cutover_start_records_the_staging_dir_and_fingerprint(tmp_path):
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
     core = _git("rev-parse", "HEAD", cwd=stack)
-    _stage_env(tmp_path, tools, core)
+    _stage_env(tmp_path, tools)
     # The fixture's tooling commit has no wow-server-sp-admin/: the run stops at
     # snapshot_tooling, after the state was recorded.
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes", "--skip-rehearsal")
     assert r.returncode != 0 and (tmp_path / "work/current").is_symlink(), r.stdout + r.stderr
     text = ((tmp_path / "work/current").resolve() / "state.env").read_text().splitlines()
-    assert f"STAGING_SRC={tmp_path / 'work/staging' / ('src-' + core[:12])}" in text
+    assert f"STAGING_SRC={tmp_path / 'work/staging' / ('src-' + _build_id(tools))}" in text
     assert f"BUILD_FINGERPRINT={_fingerprint(tools)}" in text
 
 
@@ -1968,8 +2013,8 @@ def test_g1_stage_recopies_a_rollback_copy_that_is_itself_incomplete(tmp_path, e
     assert "differ" not in r.stderr
     copies = [line for line in _calls(tmp_path).splitlines() if f"-v {ROLLBACK_VOL}:/dst " in line]
     assert len(copies) == 1 and f"-v {LIVE_VOL}:/src:ro" in copies[0], copies
-    core12 = _git("rev-parse", "--short=12", "HEAD", cwd=stack)
-    assert f"CLIENT_DATA_ROLLBACK_VOLUME={ROLLBACK_VOL}" in (staging.parent / f"stage-{core12}.env").read_text()
+    build = _build_id(tools)
+    assert f"CLIENT_DATA_ROLLBACK_VOLUME={ROLLBACK_VOL}" in (staging.parent / f"stage-{build}.env").read_text()
 
 
 @pytest.mark.parametrize("code, rc, shown", [
@@ -2113,8 +2158,8 @@ def test_d4_stage_recopies_a_rollback_volume_whose_marker_bytes_are_not_an_exact
     assert f"-v {LIVE_VOL}:/src:ro" in copies[0]
     assert "find /dst -mindepth 1 -delete" in copies[0] and ".acup-complete" in copies[0]
     assert "differ" not in r.stderr and "3.23188e+09" in r.stdout + r.stderr  # the log says why it copies
-    core12 = _git("rev-parse", "--short=12", "HEAD", cwd=stack)
-    assert f"CLIENT_DATA_ROLLBACK_VOLUME={ROLLBACK_VOL}" in (staging.parent / f"stage-{core12}.env").read_text()
+    build = _build_id(tools)
+    assert f"CLIENT_DATA_ROLLBACK_VOLUME={ROLLBACK_VOL}" in (staging.parent / f"stage-{build}.env").read_text()
 
 
 # D5 fix: pre-db-import SQL (old mod-IP AUTO_INCREMENT gameobject guids) ----------
@@ -2228,7 +2273,7 @@ def test_d5_a_failing_pre_db_import_sql_stops_the_cutover_before_the_stack_start
 def test_d5_a_pre_db_import_sql_file_without_one_guard_line_fails_before_any_sql_runs(tmp_path):
     tools, stack, bind, archive, env = _rehearse_fixture(tmp_path)
     (tools / PRE_DB_IMPORT / "0002-unguarded.sql").write_text("UPDATE acore_world.gameobject SET state = 1;\n")
-    _stage_env(tmp_path, tools, _git("rev-parse", "HEAD", cwd=stack))  # staged with it
+    _stage_env(tmp_path, tools)  # staged with it
     r = _run(tmp_path, tools, stack, bind, "rehearse", "--archive", str(archive), **env)
     assert r.returncode == 1, r.stdout + r.stderr
     log = (_rehearsal_dir(tmp_path) / "pre-db-import.log").read_text()
@@ -2245,8 +2290,8 @@ def _edit_pre_db_import_sql(tools: Path) -> None:
 def test_d5_a_changed_pre_db_import_sql_file_invalidates_the_stage_for_the_cutover(tmp_path):
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
     core = _git("rev-parse", "HEAD", cwd=stack)
-    _stage_env(tmp_path, tools, core)
-    _rehearsal_result(tmp_path, tools, core)
+    _stage_env(tmp_path, tools)
+    _rehearsal_result(tmp_path, tools)
     _edit_pre_db_import_sql(tools)
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes")
     assert r.returncode == 1
@@ -2277,7 +2322,7 @@ def test_d5_a_resume_refuses_a_pre_db_import_sql_file_changed_since_the_cutover_
 
 def test_d5_a_dry_run_cutover_prints_the_pre_db_import_sql_without_running_it(tmp_path):
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
-    _stage_env(tmp_path, tools, _git("rev-parse", "HEAD", cwd=stack))
+    _stage_env(tmp_path, tools)
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes",
              "--skip-rehearsal", "--dry-run")
     assert r.returncode == 0, r.stdout + r.stderr
@@ -2301,8 +2346,7 @@ def _switch_config_fixture(tmp_path: Path):
     _stopped(tmp_path, "ac-worldserver", "ac-authserver")
     _stub_script(bind / "rm", "rm")
     _stub_script(tools / "migrate-ac-env.sh", "migrate-ac-env.sh", rc=1)  # record argv, stop there
-    for module, name in (("mod-playerbots", "playerbots"), ("mod-ah-bot-plus", "mod_ahbot"),
-                         ("mod-individual-progression", "individualProgression")):
+    for module, name in MODULE_DISTS:
         (stack / "modules" / module / "conf").mkdir()
         (stack / "modules" / module / "conf" / f"{name}.conf.dist").write_text(f"{name}.X = 1\n")
     state = _cutover_state(tmp_path, stack, _before("switch_config"), ADMIN_WAS_RUNNING="true")
@@ -2311,7 +2355,7 @@ def _switch_config_fixture(tmp_path: Path):
 
 def test_log_cap_dry_run_cutover_prints_the_ensure_call_before_migrate_ac_env(tmp_path):
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
-    _stage_env(tmp_path, tools, _git("rev-parse", "HEAD", cwd=stack))
+    _stage_env(tmp_path, tools)
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes",
              "--skip-rehearsal", "--dry-run")
     assert r.returncode == 0, r.stdout + r.stderr
@@ -2355,8 +2399,8 @@ def test_log_cap_preflight_fails_on_an_override_the_cutover_would_refuse(tmp_pat
 def test_log_cap_refusal_stops_a_fresh_cutover_before_the_confirmation(tmp_path):
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
     core = _git("rev-parse", "HEAD", cwd=stack)
-    _stage_env(tmp_path, tools, core)
-    _rehearsal_result(tmp_path, tools, core)
+    _stage_env(tmp_path, tools)
+    _rehearsal_result(tmp_path, tools)
     (stack / "docker-compose.override.yml").write_text(CONFLICTING_LOGGING)
     # No --yes: reaching the UPGRADE prompt would fail differently (no stdin).
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous)
@@ -2419,3 +2463,354 @@ def test_log_cap_rehearsal_applies_the_override_migration_to_its_copy_only(tmp_p
     assert copy.count("    logging:\n      driver: json-file\n") == 4
     assert "    stop_grace_period: 120s\n" in copy
     assert (stack / "docker-compose.override.yml").read_text() == LIVE_OVERRIDE
+
+
+# ---------------------------------------------------------------------------
+# Fifth pinned repository (mod-ollama-chat): a live stack that has only the
+# four older checkouts — between deploying this tooling and the cutover that
+# adds it, and after a rollback of that cutover. Same stub-only PATH.
+
+OC_REL = "modules/mod-ollama-chat"
+OC_DIST = "OllamaChat.Enable = 0\nOllamaChat.Url = http://localhost:11434\n"
+
+
+def _oc_upstream_with_conf(tmp_path: Path, tools: Path) -> str:
+    """Give the (not yet live) mod-ollama-chat upstream its conf template and pin that commit."""
+    upstream = tmp_path / "upstream" / "mod-ollama-chat"
+    (upstream / "conf").mkdir()
+    (upstream / "conf" / "mod_ollama_chat.conf.dist").write_text(OC_DIST)
+    _git("add", ".", cwd=upstream)
+    _git("commit", "-qm", "conf", cwd=upstream)
+    rev = _git("rev-parse", "HEAD", cwd=upstream)
+    _pin(tools, "MOD_OLLAMA_CHAT_REV", rev)
+    return rev
+
+
+def _absent_staging(tmp_path: Path, tools: Path, stack: Path) -> Path:
+    """The staging checkout `stage` leaves on a four-repo stack: the live trees plus a
+    shallow clone of mod-ollama-chat at its pin (stage fetches with --depth 1)."""
+    staging = tmp_path / "work" / "staging" / f"src-{_build_id(tools)}"
+    shutil.copytree(stack, staging, symlinks=True)
+    upstream = tmp_path / "upstream" / "mod-ollama-chat"
+    _git("clone", "-q", "--depth", "1", "--branch", "main", f"file://{upstream}", str(staging / OC_REL), cwd=tmp_path)
+    _git("remote", "set-url", "origin", OC_ORIGIN, cwd=staging / OC_REL)
+    (staging / "modules/mod-ah-bot-plus/conf").mkdir(exist_ok=True)
+    shutil.copy(stack / "configs/modules/mod_ahbot.conf.dist", staging / "modules/mod-ah-bot-plus/conf")
+    return staging
+
+
+def test_build_id_hashes_every_pinned_revision_and_names_the_candidate(tmp_path):
+    tools, stack, bind, _ = _addendum_fixture(tmp_path)
+    r = _run(tmp_path, tools, stack, bind, "status")
+    assert r.returncode == 0, r.stderr
+    assert f"(candidate upgrade-{_build_id(tools)})" in r.stdout
+    for label, key in zip(("core", "mod-playerbots", "mod-ah-bot-plus", "mod-individual-progression",
+                           "mod-ollama-chat"), REV_KEYS):
+        assert f"{label} {_versions(tools)[key][:12]}" in r.stdout, label
+    before = _build_id(tools)
+    _pin(tools, "MOD_OLLAMA_CHAT_REV", "e" * 40)  # a module-only bump gets its own tag
+    assert _build_id(tools) != before
+    r = _run(tmp_path, tools, stack, bind, "status")
+    assert f"(candidate upgrade-{_build_id(tools)})" in r.stdout
+    script = (SCRIPTS_DIR / "upgrade-azerothcore.sh").read_text()
+    assert "AC_CORE_REV:0:12}\\n" not in script and 'src-%s\\n\' "$UPGRADE_ROOT" "${AC_CORE_REV' not in script
+
+
+def test_stage_names_its_env_tree_and_build_log_by_the_build_id(tmp_path):
+    tools, stack, bind, staging = _stage_fixture(tmp_path)
+    r = _run(tmp_path, tools, stack, bind, "stage", **{f"FAKE_VERSION_{_key(TARGET_VOL)}": "v20.0"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    build = _build_id(tools)
+    text = (staging.parent / f"stage-{build}.env").read_text().splitlines()
+    assert f"CANDIDATE_TAG=upgrade-{build}" in text and f"STAGING_SRC={staging}" in text
+    assert (staging.parent / f"build-{build}.log").exists()
+    assert f"MOD_OLLAMA_CHAT_REV={_versions(tools)['MOD_OLLAMA_CHAT_REV']}" in text
+    # The candidate must link OpenSSL (mod-ollama-chat's HTTPS).
+    check = [line for line in _calls(tmp_path).splitlines()
+             if line.startswith(f"docker run --rm --network none --entrypoint sh acore/ac-wotlk-worldserver:upgrade-{build} -c ")]
+    assert len(check) == 1 and "ldd" in check[0] and "grep -q libssl" in check[0], check
+
+
+def test_stage_fails_when_the_candidate_worldserver_does_not_link_openssl(tmp_path):
+    tools, stack, bind, staging = _stage_fixture(tmp_path)
+    r = _run(tmp_path, tools, stack, bind, "stage", FAKE_NO_LIBSSL="1",
+             **{f"FAKE_VERSION_{_key(TARGET_VOL)}": "v20.0"})
+    assert r.returncode == 1
+    assert "does not link libssl" in r.stderr and "nothing was staged" in r.stderr
+    assert not list(staging.parent.glob("stage-*.env"))
+    assert "volume create" not in _calls(tmp_path)
+
+
+def test_stage_skips_the_openssl_check_without_mod_ollama_chat_in_the_specs():
+    script = (SCRIPTS_DIR / "upgrade-azerothcore.sh").read_text()
+    check = script[script.index("if has_spec mod-ollama-chat; then"):]
+    assert check.index("grep -q libssl") < check.index("\n    fi\n")
+
+
+def test_preflight_passes_on_a_four_repo_stack_and_names_the_module_the_cutover_adds(tmp_path):
+    tools, stack, bind, previous = _addendum_fixture(tmp_path, ollama="absent")
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "[OK]   mod-ollama-chat: not installed yet (the cutover adds it)" in r.stdout
+    assert "[OK]   configs/modules/mod_ollama_chat.conf: mod-ollama-chat not installed yet (the cutover seeds it)" in r.stdout
+    assert "[OK]   previous repository revision pins the live checkouts' revisions" in r.stdout
+    assert not (stack / OC_REL).exists()
+    assert not any(m in _calls(tmp_path) for m in MUTATING)
+
+
+def test_preflight_still_fails_a_missing_required_module(tmp_path):
+    tools, stack, bind, previous = _addendum_fixture(tmp_path)
+    shutil.rmtree(stack / "modules/mod-ah-bot-plus")
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    assert r.returncode == 1
+    assert "[FAIL] mod-ah-bot-plus:" in r.stdout
+    assert "mod-ah-bot-plus: not installed yet" not in r.stdout
+
+
+@pytest.mark.parametrize("ollama, previous_pins_oc, expected", [
+    ("absent", True, "mod-ollama-chat: pinned {oc12} at {prev12}, live absent"),
+    ("live", False, "mod-ollama-chat: pinned none at {prev12}, live {oc12}"),
+])
+def test_previous_repo_rev_compares_mod_ollama_chat_with_the_live_stack(tmp_path, ollama, previous_pins_oc, expected):
+    tools, stack, bind, _ = _addendum_fixture(tmp_path, ollama=ollama)
+    versions = (tools / "upstream-versions.env").read_text()
+    if not previous_pins_oc:
+        versions = re.sub(r"(?m)^MOD_OLLAMA_CHAT_.*\n", "", versions)
+    previous = _tooling_commit(tmp_path / "repo", versions, tmp_path)
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    assert r.returncode == 1
+    oc12 = _versions(tools)["MOD_OLLAMA_CHAT_REV"][:12]
+    assert expected.format(oc12=oc12, prev12=previous[:12]) in r.stdout, r.stdout
+
+
+def test_stage_on_a_four_repo_stack_never_creates_the_live_module_dir(tmp_path):
+    tools, stack, bind, _ = _addendum_fixture(tmp_path, ollama="absent")
+    _stub_script(tools / "apply-local-patches.sh", "apply-local-patches.sh")
+    staging = _absent_staging(tmp_path, tools, stack)
+    r = _run(tmp_path, tools, stack, bind, "stage", **{f"FAKE_VERSION_{_key(TARGET_VOL)}": "v20.0"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"mod-ollama-chat is not in the live stack yet; the cutover clones it from {staging / OC_REL}" in r.stdout
+    assert "[OK]   mod-ollama-chat: not installed yet; the cutover clones it at" in r.stdout
+    assert not (stack / OC_REL).exists() and not (stack / OC_REL).is_symlink()
+    assert (staging.parent / f"stage-{_build_id(tools)}.env").exists()
+
+
+def test_dry_run_cutover_on_a_four_repo_stack_clones_from_staging_without_network(tmp_path):
+    tools, stack, bind, previous = _addendum_fixture(tmp_path, ollama="absent")
+    _stage_env(tmp_path, tools)
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes",
+             "--skip-rehearsal", "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    src = tmp_path / "work" / "staging" / f"src-{_build_id(tools)}"
+    out = r.stdout.splitlines()
+    clone = _index(out, f"+ git clone -q --no-hardlinks {src / OC_REL} {stack / OC_REL}")
+    seturl = _index(out, f"+ git -C {stack / OC_REL} remote set-url origin https://example.invalid/mod-ollama-chat.git")
+    pin = _index(out, f"+ checkout_pinned_rev {stack / OC_REL} https://example.invalid/mod-ollama-chat.git main")
+    assert clone < seturl < pin
+    assert f"+ git -C {stack / OC_REL} checkout -q -- ." not in r.stdout
+    assert f"+ git -C {stack / OC_REL} tag -f" not in r.stdout
+    migrate = out[_index(out, "migrate-ac-env.sh --stack-dir")]
+    for dist in ("src/server/apps/worldserver/worldserver.conf.dist", "modules/mod-playerbots/conf/playerbots.conf.dist",
+                 "modules/mod-individual-progression/conf/individualProgression.conf.dist",
+                 "modules/mod-ah-bot-plus/conf/mod_ahbot.conf.dist", "modules/mod-ollama-chat/conf/mod_ollama_chat.conf.dist"):
+        assert f"--validate-against {stack / dist}" in migrate, dist
+    assert migrate.count("--validate-against") == 5
+    assert not (stack / OC_REL).exists()
+    assert not any(m in _calls(tmp_path) for m in MUTATING)
+
+
+def test_fresh_cutover_records_a_missing_module_as_absent(tmp_path):
+    tools, stack, bind, _ = _addendum_fixture(tmp_path, ollama="absent")
+    (tmp_path / "repo/wow-server-sp-admin/scripts").mkdir(parents=True)
+    (tmp_path / "repo/wow-server-sp-admin/scripts/README").write_text("admin tooling\n")
+    versions = (tools / "upstream-versions.env").read_text()
+    _git("add", ".", cwd=tmp_path / "repo")
+    _git("commit", "-qm", "admin tooling", cwd=tmp_path / "repo")
+    previous = _tooling_commit(tmp_path / "repo", re.sub(r"(?m)^MOD_OLLAMA_CHAT_.*\n", "", versions), tmp_path)
+    for path in (stack / "backup.sh", tools / "backup.sh"):
+        _stub_script(path, "backup.sh")
+    _stage_env(tmp_path, tools)
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes", "--skip-rehearsal")
+    assert r.returncode == 1 and "pre-upgrade archive not found" in r.stderr, r.stdout + r.stderr
+    text = ((tmp_path / "work/current").resolve() / "state.env").read_text().splitlines()
+    assert "OLD_REV_mod_ollama_chat=absent" in text
+    assert f"PIN_REV_mod_ollama_chat={_versions(tools)['MOD_OLLAMA_CHAT_REV']}" in text
+    assert f"CANDIDATE_TAG=upgrade-{_build_id(tools)}" in text
+    assert not (stack / OC_REL).exists()
+
+
+def test_cutover_clones_the_added_module_from_staging_and_seeds_its_conf(tmp_path):
+    tools, stack, bind, _ = _addendum_fixture(tmp_path, ollama="absent")
+    rev = _oc_upstream_with_conf(tmp_path, tools)
+    staging = _absent_staging(tmp_path, tools, stack)
+    _stub_script(tools / "apply-local-patches.sh", "apply-local-patches.sh")
+    _stub_script(tools / "migrate-ac-env.sh", "migrate-ac-env.sh", rc=1)  # record argv, stop there
+    _stub_script(bind / "rm", "rm")
+    _stopped(tmp_path, "ac-worldserver", "ac-authserver")
+    for module, name in MODULE_DISTS[:3]:
+        (stack / "modules" / module / "conf").mkdir()
+        (stack / "modules" / module / "conf" / f"{name}.conf.dist").write_text(f"{name}.X = 1\n")
+        _git("add", ".", cwd=stack / "modules" / module)
+        _git("commit", "-qm", "conf", cwd=stack / "modules" / module)
+        _pin(tools, dict(zip((m for m, _ in MODULE_DISTS), REV_KEYS[1:]))[module],
+             _git("rev-parse", "HEAD", cwd=stack / "modules" / module))
+    # Upstream is unreachable: every fetch from example.invalid would fail the switch.
+    state = _cutover_state(tmp_path, stack, _before("snapshot_state"), ADMIN_WAS_RUNNING="true",
+                           STAGING_SRC=str(staging))
+    assert "OLD_REV_mod_ollama_chat=absent" in (state / "state.env").read_text()
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes")
+    assert r.returncode == 1 and "migrate-ac-env.sh" in _calls(tmp_path), r.stdout + r.stderr
+    module = stack / OC_REL
+    assert _git("rev-parse", "HEAD", cwd=module) == rev
+    assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=module) == "main"
+    assert _git("remote", "get-url", "origin", cwd=module) == OC_ORIGIN
+    # snapshot_state neither tagged nor diffed a module that was not there.
+    assert not (state / "patches-live/mod-ollama-chat.diff").exists()
+    assert (state / "patches-live/mod-playerbots.diff").exists()
+    assert (stack / "configs/modules/mod_ollama_chat.conf.dist").read_text() == OC_DIST
+    assert (stack / "configs/modules/mod_ollama_chat.conf").read_text() == OC_DIST
+    lines = _calls(tmp_path).splitlines()
+    migrate = lines[_index(lines, "migrate-ac-env.sh ")]
+    assert f"--validate-against {module}/conf/mod_ollama_chat.conf.dist" in migrate
+    assert migrate.count("--validate-against") == 5
+
+
+def _rolled_back_module_fixture(tmp_path: Path, step: str = "switch_config", link: bool = False):
+    """A five-repo-tooling cutover of a four-repo stack, stopped inside STEP after
+    switch_code cloned mod-ollama-chat and switch_config seeded its conf."""
+    tools, stack, bind, _ = _addendum_fixture(tmp_path, ollama="absent")
+    _stub_script(tools / "restore-azerothcore.sh", "restore-azerothcore.sh")
+    _stub_script(bind / "rm", "rm")
+    state = _cutover_state(tmp_path, stack, _before(step), ADMIN_WAS_RUNNING="true", SWITCH_CODE_STARTED="1")
+    upstream = tmp_path / "upstream" / "mod-ollama-chat"
+    if link:
+        (stack / OC_REL).symlink_to(upstream)
+    else:
+        _git("clone", "-q", f"file://{upstream}", str(stack / OC_REL), cwd=tmp_path)
+    for f in ("mod_ollama_chat.conf", "mod_ollama_chat.conf.dist"):
+        (stack / "configs/modules" / f).write_text(OC_DIST)
+    return tools, stack, bind, state
+
+
+def test_rollback_removes_a_module_the_cutover_added_and_its_seeded_conf(tmp_path):
+    tools, stack, bind, state = _rolled_back_module_fixture(tmp_path)
+    r = _run(tmp_path, tools, stack, bind, "rollback", "--state", str(state), "--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    rm = [line for line in _calls(tmp_path).splitlines() if line.startswith("rm ")]
+    assert f"rm -rf -- {stack / OC_REL}" in rm
+    assert f"rm -f -- {stack / 'configs/modules/mod_ollama_chat.conf'}" in rm
+    assert f"rm -f -- {stack / 'configs/modules/mod_ollama_chat.conf.dist'}" in rm
+    assert all(OC_REL in line or "mod_ollama_chat.conf" in line for line in rm), rm
+    lines = _calls(tmp_path).splitlines()
+    assert _index(lines, f"rm -rf -- {stack / OC_REL}") < _index(lines, "restore-azerothcore.sh")
+    assert "ROLLED_BACK=1" in (state / "state.env").read_text()
+
+
+def test_rollback_keeps_a_pre_cutover_conf_of_the_added_module(tmp_path):
+    tools, stack, bind, state = _rolled_back_module_fixture(tmp_path)
+    (state / "configs/modules/mod_ollama_chat.conf").write_text("stale but pre-cutover\n")
+    r = _run(tmp_path, tools, stack, bind, "rollback", "--state", str(state), "--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    rm = [line for line in _calls(tmp_path).splitlines() if line.startswith("rm ")]
+    assert f"rm -f -- {stack / 'configs/modules/mod_ollama_chat.conf'}" not in rm
+    assert f"rm -f -- {stack / 'configs/modules/mod_ollama_chat.conf.dist'}" in rm
+
+
+def test_rollback_refuses_to_remove_a_symlinked_added_module_before_any_mutation(tmp_path):
+    tools, stack, bind, state = _rolled_back_module_fixture(tmp_path, link=True)
+    r = _run(tmp_path, tools, stack, bind, "rollback", "--state", str(state), "--yes")
+    assert r.returncode == 1
+    assert "not a removable module dir" in r.stderr
+    assert not any(m in _calls(tmp_path) for m in MUTATING)
+    assert "rm " not in _calls(tmp_path)
+    assert "ROLLBACK_STARTED" not in (state / "state.env").read_text()
+
+
+def test_rollback_leaves_a_module_dir_the_cutover_never_created(tmp_path):
+    tools, stack, bind, _ = _addendum_fixture(tmp_path, ollama="absent")
+    _stub_script(bind / "rm", "rm")
+    state = _cutover_state(tmp_path, stack, _before("backup"), ADMIN_WAS_RUNNING="true")
+    (stack / OC_REL).mkdir(parents=True)
+    r = _run(tmp_path, tools, stack, bind, "rollback", "--state", str(state), "--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "was not created by this cutover and is left as it is" in r.stderr
+    assert "rm -rf" not in _calls(tmp_path)
+
+
+def test_rollback_of_a_state_without_the_fifth_label_refuses_before_any_mutation(tmp_path):
+    # A cutover recorded by four-repo tooling: roll it back with that tooling.
+    tools, stack, bind, _ = _addendum_fixture(tmp_path)
+    state = _cutover_state(tmp_path, stack, _before("backup"), ADMIN_WAS_RUNNING="true")
+    text = (state / "state.env").read_text()
+    (state / "state.env").write_text(re.sub(r"(?m)^(OLD|PIN)_REV_mod_ollama_chat=.*\n", "", text))
+    r = _run(tmp_path, tools, stack, bind, "rollback", "--state", str(state), "--yes")
+    assert r.returncode == 1
+    assert "no recorded pre-upgrade revision for mod-ollama-chat" in r.stderr
+    assert not any(m in _calls(tmp_path) for m in MUTATING)
+
+
+def test_finalize_of_a_core12_state_from_the_four_repo_tooling_deletes_what_it_recorded(tmp_path):
+    # The live 2026-12-20 cutover was made by the four-repo tooling: tag upgrade-<core12>,
+    # STAGING_SRC src-<core12>, four OLD_REV labels. The five-repo tooling must finalize it.
+    tools, stack, bind, _ = _addendum_fixture(tmp_path)
+    _stub_script(bind / "rm", "rm")
+    core12 = _git("rev-parse", "HEAD", cwd=stack)[:12]
+    staging = tmp_path / "work" / "staging" / f"src-{core12}"
+    state = _cutover_state(tmp_path, stack, STEPS, CUTOVER_OK="1", CANDIDATE_TAG=f"upgrade-{core12}",
+                           STAGING_SRC=str(staging), CLIENT_DATA_ROLLBACK_VOLUME="acup-client-data-rollback-v19")
+    text = (state / "state.env").read_text()
+    (state / "state.env").write_text(re.sub(r"(?m)^(OLD|PIN)_REV_mod_ollama_chat=.*\n", "", text))
+    assert f"upgrade-{core12}" != f"upgrade-{_build_id(tools)}"
+    r = _run(tmp_path, tools, stack, bind, "finalize", "--state", str(state), "--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    calls = _calls(tmp_path)
+    for svc in ("worldserver", "authserver", "db-import", "client-data"):
+        assert f"docker image rm acore/ac-wotlk-{svc}:upgrade-{core12}" in calls
+        assert f"docker image rm acore/ac-wotlk-{svc}:preupgrade-x" in calls
+    assert f"upgrade-{_build_id(tools)}" not in calls
+    assert [line for line in calls.splitlines() if line.startswith("rm ")] == [f"rm -rf -- {staging}"]
+    assert "docker volume rm acup-client-data-rollback-v19" in calls
+    assert "FINALIZED=1" in (state / "state.env").read_text()
+
+
+def test_finalize_falls_back_to_the_core12_tag_suffix_when_no_staging_src_was_recorded(tmp_path):
+    tools, stack, bind, _ = _addendum_fixture(tmp_path)
+    _stub_script(bind / "rm", "rm")
+    state = _cutover_state(tmp_path, stack, STEPS, CUTOVER_OK="1", CANDIDATE_TAG="upgrade-020e207d73eb")
+    r = _run(tmp_path, tools, stack, bind, "finalize", "--state", str(state), "--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    rm = [line for line in _calls(tmp_path).splitlines() if line.startswith("rm ")]
+    assert rm == [f"rm -rf -- {tmp_path / 'work/staging/src-020e207d73eb'}"]
+
+
+def test_resume_of_a_core12_tagged_cutover_refuses_the_five_repo_tooling(tmp_path):
+    tools, stack, bind, state = _resume_fixture(tmp_path, "switch_code")
+    text = (state / "state.env").read_text()
+    core12 = _git("rev-parse", "HEAD", cwd=stack)[:12]
+    (state / "state.env").write_text(re.sub(r"(?m)^CANDIDATE_TAG=.*$", f"CANDIDATE_TAG=upgrade-{core12}", text))
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes")
+    assert r.returncode == 1
+    assert f"upgrade-{core12} -> upgrade-{_build_id(tools)}" in r.stderr
+    _no_mutation(tmp_path)
+
+
+def test_rehearsal_validates_the_overrides_against_all_five_dists(tmp_path):
+    tools, stack, bind, archive, env = _rehearse_fixture(tmp_path)
+    _stub_script(tools / "migrate-ac-env.sh", "migrate-ac-env.sh", rc=1)
+    r = _run(tmp_path, tools, stack, bind, "rehearse", "--archive", str(archive), **env)
+    assert r.returncode != 0
+    lines = _calls(tmp_path).splitlines()
+    migrate = lines[_index(lines, "migrate-ac-env.sh ")]
+    src = tmp_path / "work" / "staging" / f"src-{_build_id(tools)}"
+    assert migrate.count("--validate-against") == 5
+    assert f"--validate-against {src}/modules/mod-ollama-chat/conf/mod_ollama_chat.conf.dist" in migrate
+
+
+def test_module_confs_and_dist_lists_include_mod_ollama_chat():
+    script = (SCRIPTS_DIR / "upgrade-azerothcore.sh").read_text()
+    assert '"mod-ollama-chat:mod_ollama_chat"' in script
+    assert "ADDABLE_MODULES=(mod-ollama-chat)" in script
+    # One helper feeds every --validate-against list; none is spelled out by hand.
+    assert script.count('--validate-against "$') == 1
+    assert 'mod-ollama-chat) echo MOD_OLLAMA_CHAT_REV ;;' in script
+    assert "*) key=MOD_IP_REV" not in script

@@ -2169,10 +2169,11 @@ adopt_existing_install() {
         fi
         if [ -d "$STACK_DIR/modules/mod-playerbots" ] \
            && [ -d "$STACK_DIR/modules/mod-ah-bot-plus" ] \
-           && [ -d "$STACK_DIR/modules/mod-individual-progression" ]; then
-            echo "  ✓ All three modules present"
+           && [ -d "$STACK_DIR/modules/mod-individual-progression" ] \
+           && [ -d "$STACK_DIR/modules/mod-ollama-chat" ]; then
+            echo "  ✓ All four modules present"
         else
-            echo "  ✗ mod-playerbots and/or mod-ah-bot-plus and/or mod-individual-progression modules missing"
+            echo "  ✗ mod-playerbots and/or mod-ah-bot-plus and/or mod-individual-progression and/or mod-ollama-chat modules missing"
             fail=1
         fi
     else
@@ -2671,6 +2672,13 @@ if should_run_phase "1"; then
         "mod-individual-progression" \
         "ZhengPeiRu21/mod-individual-progression"
 
+    clone_or_verify_repo \
+        "https://github.com/DustinHendrickson/mod-ollama-chat.git" \
+        "main" \
+        "${STACK_DIR}/modules/mod-ollama-chat" \
+        "mod-ollama-chat" \
+        "DustinHendrickson/mod-ollama-chat"
+
     pin_upstream_checkouts
 
     # VERIFY Phase 1
@@ -2685,6 +2693,8 @@ if should_run_phase "1"; then
     ls modules/mod-ah-bot-plus/ | head -10
     # shellcheck disable=SC2012 # Informational listing of known alphanumeric module directories.
     ls modules/mod-individual-progression/ | head -10
+    # shellcheck disable=SC2012 # Informational listing of known alphanumeric module directories.
+    ls modules/mod-ollama-chat/ | head -10
     ls modules/mod-ah-bot-plus/conf/
 
     mark_phase_complete "1" "Repos cloned"
@@ -3383,7 +3393,7 @@ ls -ld /azerothcore/env/dist/logs || true
 '
 
     need_extract=false
-    required_templates=("mod_ahbot.conf.dist" "individualProgression.conf.dist")
+    required_templates=("mod_ahbot.conf.dist" "individualProgression.conf.dist" "mod_ollama_chat.conf.dist")
 
     if [ ! -f configs/modules/playerbots.conf.dist ] && [ ! -f configs/modules/mod_playerbots.conf.dist ]; then
         need_extract=true
@@ -3409,7 +3419,7 @@ ls -ld /azerothcore/env/dist/logs || true
                 echo "Template already present, not overwriting: $dest"
             fi
             found_templates=1
-        done < <(find modules/mod-playerbots modules/mod-ah-bot-plus modules/mod-individual-progression \
+        done < <(find modules/mod-playerbots modules/mod-ah-bot-plus modules/mod-individual-progression modules/mod-ollama-chat \
             -type f -path '*/conf/*.conf.dist' -print0 2>/dev/null || true)
 
         # Fallback for future image layouts that may install module configs into
@@ -3431,6 +3441,7 @@ ls -ld /azerothcore/env/dist/logs || true
                 echo "  modules/mod-playerbots/**/conf/*.conf.dist"
                 echo "  modules/mod-ah-bot-plus/**/conf/*.conf.dist"
                 echo "  modules/mod-individual-progression/**/conf/*.conf.dist"
+                echo "  modules/mod-ollama-chat/**/conf/*.conf.dist"
                 echo "  ${WORLDSERVER_IMAGE}:/azerothcore/env/dist/etc/modules"
                 exit 1
             fi
@@ -3462,6 +3473,8 @@ ls -ld /azerothcore/env/dist/logs || true
     ls configs/modules/playerbots.conf 2>/dev/null || ls configs/modules/mod_playerbots.conf
     ls configs/modules/individualProgression.conf.dist
     ls configs/modules/individualProgression.conf
+    ls configs/modules/mod_ollama_chat.conf.dist
+    ls configs/modules/mod_ollama_chat.conf
 
     mark_phase_complete "3.1" "Conf templates installed; live configs created"
 fi

@@ -92,3 +92,16 @@ def test_settings_rows_use_native_detail_buttons_separate_from_text_inputs():
     assert 'class="key-row-select"' in script
     assert "row.querySelector('.key-row-select').addEventListener('click'" in script
     assert "row.setAttribute('role', 'button');" not in script
+
+
+def test_settings_html_has_one_source_checkbox_per_dist_file():
+    import re
+
+    from app.services.config_index import DIST_FILE_NAMES
+
+    html = _read("app/templates/settings.html")
+    group = html[html.index('<div class="check-group">'):]
+    group = group[:group.index("</div>")]
+    values = re.findall(r'<input type="checkbox" value="([^"]+)" checked>', group)
+    assert tuple(values) == DIST_FILE_NAMES
+    assert "> mod_ollama_chat</label>" in group

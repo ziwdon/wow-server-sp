@@ -35,6 +35,7 @@ if [ "$1" = compose ]; then
     for arg in "$@"; do
         if [ "$arg" = build ] && [ "${ADMIN_REDEPLOY_CASE:-healthy}" = build-fail ]; then exit 42; fi
         if [ "$arg" = build ] && [ -n "${ADMIN_REDEPLOY_DIST_LOG:-}" ]; then cat "$STACK_DIR"/.redeploy.*/build/dist/playerbots.conf.dist > "$ADMIN_REDEPLOY_DIST_LOG"; fi
+        if [ "$arg" = build ] && [ -n "${ADMIN_REDEPLOY_DIST_LIST:-}" ]; then (cd "$STACK_DIR"/.redeploy.*/build/dist && printf '%s\\n' *.conf.dist) > "$ADMIN_REDEPLOY_DIST_LIST"; fi
         if [ "$arg" = up ]; then
             if [ ! -f "$ADMIN_REDEPLOY_STATE" ]; then echo candidate > "$ADMIN_REDEPLOY_STATE"; else echo rollback > "$ADMIN_REDEPLOY_STATE"; fi
         fi
@@ -202,13 +203,53 @@ def test_redeploy_lock_contention_is_non_disruptive(tmp_path):
     assert calls == ""
 
 
+FIVE_DISTS = ("src/server/apps/worldserver/worldserver.conf.dist",
+              "modules/mod-playerbots/conf/playerbots.conf.dist",
+              "modules/mod-ah-bot-plus/conf/mod_ahbot.conf.dist",
+              "modules/mod-individual-progression/conf/individualProgression.conf.dist",
+              "modules/mod-ollama-chat/conf/mod_ollama_chat.conf.dist")
+
+
+def test_candidate_stages_all_five_dists_from_the_ac_source_tree(tmp_path):
+    stack = _stack(tmp_path)
+    ac = tmp_path / "ac"
+    for rel in FIVE_DISTS:
+        (ac / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ac / rel).write_text(f"# from {rel}\n")
+    bind = _stubs(tmp_path)
+    dist_list = bind / "dist.list"
+    result, _ = _run(stack, bind, "healthy",
+                     extra_env={"AC_STACK_DIR": str(ac), "ADMIN_REDEPLOY_DIST_LIST": str(dist_list)})
+    assert result.returncode == 0, result.stderr
+    assert sorted(dist_list.read_text().split()) == sorted(Path(rel).name for rel in FIVE_DISTS)
+    assert "using docs/configs copies" not in result.stderr
+
+
+def test_a_four_repo_ac_stack_falls_back_to_the_docs_copies(tmp_path):
+    # Between deploying the five-repo tooling and the upgrade cutover the stack has no mod-ollama-chat.
+    stack = _stack(tmp_path)
+    ac = tmp_path / "ac"
+    for rel in FIVE_DISTS[:4]:
+        (ac / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ac / rel).write_text(f"# from {rel}\n")
+    bind = _stubs(tmp_path)
+    result, _ = _run(stack, bind, "healthy", extra_env={"AC_STACK_DIR": str(ac)})
+    assert "mod-ollama-chat/conf/mod_ollama_chat.conf.dist not found; using docs/configs copies" in result.stderr
+
+
+def test_both_admin_scripts_stage_the_same_five_dists():
+    for script in (REDEPLOY_SH, REDEPLOY_SH.parent / "install-azerothcore-admin.sh"):
+        text = script.read_text()
+        body = text[text.index("stage_conf_dists() {"):]
+        body = body[:body.index("\n}\n")]
+        assert [line.strip().strip('"').replace("$AC_STACK_DIR/", "") for line in body.splitlines()
+                if line.strip().startswith('"$AC_STACK_DIR/')] == list(FIVE_DISTS), script
+
+
 def test_candidate_key_index_comes_from_the_ac_source_tree(tmp_path):
     stack = _stack(tmp_path)
     ac = tmp_path / "ac"
-    for rel in ("src/server/apps/worldserver/worldserver.conf.dist",
-                "modules/mod-playerbots/conf/playerbots.conf.dist",
-                "modules/mod-ah-bot-plus/conf/mod_ahbot.conf.dist",
-                "modules/mod-individual-progression/conf/individualProgression.conf.dist"):
+    for rel in FIVE_DISTS:
         (ac / rel).parent.mkdir(parents=True, exist_ok=True)
         (ac / rel).write_text(f"# from {rel}\nPlayerbots.Enabled = 1\n")
     bind = _stubs(tmp_path)

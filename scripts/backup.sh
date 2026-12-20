@@ -182,6 +182,14 @@ core_rev="$(git_rev "${STACK_DIR}")"
 pb_rev="$(git_rev "${STACK_DIR}/modules/mod-playerbots")"
 ahbot_rev="$(git_rev "${STACK_DIR}/modules/mod-ah-bot-plus")"
 ip_rev="$(git_rev "${STACK_DIR}/modules/mod-individual-progression")"
+# mod-ollama-chat is recorded only when the stack has its checkout: a stack the
+# upgrade cutover has not given it yet (or one rolled back to four repos) has no
+# such module, and the restore revision guard treats "absent from the manifest
+# and absent on disk" as a match. Never `unknown` for an absent dir.
+oc_entry=""
+if [ -d "${STACK_DIR}/modules/mod-ollama-chat/.git" ]; then
+    oc_entry=$',\n    "mod-ollama-chat": "'"$(git_rev "${STACK_DIR}/modules/mod-ollama-chat")"'"'
+fi
 ac_image="${DOCKER_IMAGE_TAG:-unknown}"
 image_id() {
     local id
@@ -215,7 +223,7 @@ cat > "${STAGE}/manifest.json" <<MANIFEST
     "core": "${core_rev}",
     "mod-playerbots": "${pb_rev}",
     "mod-ah-bot-plus": "${ahbot_rev}",
-    "mod-individual-progression": "${ip_rev}"
+    "mod-individual-progression": "${ip_rev}"${oc_entry}
   },
   "ac_image": "${ac_image}",
   "images": {

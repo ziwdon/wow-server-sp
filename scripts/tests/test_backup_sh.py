@@ -545,3 +545,47 @@ def test_prerollback_label_is_accepted_and_never_pruned(tmp_path):
     r = _run(stack, bind)  # daily mode prunes
     assert r.returncode == 0, r.stderr
     assert old.exists(), "pre-rollback archives must survive daily pruning"
+
+
+def _manifest(stack: Path) -> dict:
+    archives = list((stack / "backups").glob("azerothcore-backup-manual-*.tar.gz"))
+    assert len(archives) == 1
+    with tarfile.open(archives[0]) as tf:
+        return json.loads(tf.extractfile("manifest.json").read())
+
+
+def test_manifest_omits_mod_ollama_chat_when_the_stack_has_no_checkout(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    r = _run(stack, bind, "--label", "manual")
+    assert r.returncode == 0, r.stderr
+    revisions = _manifest(stack)["git_revisions"]
+    assert set(revisions) == {"core", "mod-playerbots", "mod-ah-bot-plus", "mod-individual-progression"}
+    assert "unknown" not in json.dumps(revisions.get("mod-ollama-chat", ""))
+
+
+def test_manifest_omits_mod_ollama_chat_for_a_dir_without_its_own_git(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    (stack / "modules" / "mod-ollama-chat").mkdir(parents=True)
+    r = _run(stack, bind, "--label", "manual")
+    assert r.returncode == 0, r.stderr
+    assert "mod-ollama-chat" not in _manifest(stack)["git_revisions"]
+
+
+def test_manifest_records_mod_ollama_chat_when_its_checkout_exists(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    (stack / "modules" / "mod-ollama-chat" / ".git").mkdir(parents=True)
+    r = _run(stack, bind, "--label", "manual")
+    assert r.returncode == 0, r.stderr
+    revisions = _manifest(stack)["git_revisions"]
+    assert list(revisions) == ["core", "mod-playerbots", "mod-ah-bot-plus", "mod-individual-progression",
+                               "mod-ollama-chat"]
+    assert revisions["mod-ollama-chat"] == "deadbeef"
+
+
+def test_manifest_records_unknown_when_the_mod_ollama_chat_lookup_fails(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    (stack / "modules" / "mod-ollama-chat" / ".git").mkdir(parents=True)
+    _make_stub(bind / "git", '#!/bin/bash\ncase "$*" in *mod-ollama-chat*) exit 128 ;; esac\necho deadbeef\n')
+    r = _run(stack, bind, "--label", "manual")
+    assert r.returncode == 0, r.stderr
+    assert _manifest(stack)["git_revisions"]["mod-ollama-chat"] == "unknown"

@@ -25,6 +25,7 @@ stage_conf_dists() {
         "$AC_STACK_DIR/modules/mod-playerbots/conf/playerbots.conf.dist"
         "$AC_STACK_DIR/modules/mod-ah-bot-plus/conf/mod_ahbot.conf.dist"
         "$AC_STACK_DIR/modules/mod-individual-progression/conf/individualProgression.conf.dist"
+        "$AC_STACK_DIR/modules/mod-ollama-chat/conf/mod_ollama_chat.conf.dist"
     )
     for f in "${sources[@]}"; do
         if [ ! -f "$f" ]; then

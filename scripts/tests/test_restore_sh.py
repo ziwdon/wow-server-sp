@@ -817,6 +817,7 @@ def _git_stub(bind: Path, no_commits: str = "") -> None:
         '  */modules/mod-playerbots) echo 2222222222222222222222222222222222222222 ;;\n'
         '  */modules/mod-ah-bot-plus) echo 3333333333333333333333333333333333333333 ;;\n'
         '  */modules/mod-individual-progression) echo 4444444444444444444444444444444444444444 ;;\n'
+        '  */modules/mod-ollama-chat) echo 5555555555555555555555555555555555555555 ;;\n'
         '  *) echo 1111111111111111111111111111111111111111 ;;\n'
         'esac\n'
     ))
@@ -964,6 +965,57 @@ def test_dr_restore_treats_a_failing_git_lookup_as_unknown(tmp_path):
     assert r.returncode == 1
     assert "mod-playerbots: archive 222222222222 / stack unknown" in r.stderr
     assert not logf.exists()
+
+
+OC = "mod-ollama-chat"
+
+
+def _oc_guard(tmp_path, *, manifest_rev=None, on_disk=None):
+    """Run the revision guard with mod-ollama-chat in the manifest (manifest_rev) and/or on disk.
+
+    on_disk: None = no dir, "git" = a checkout with its own .git, "plain" = a dir without one.
+    """
+    stack = _stack(tmp_path)
+    _mark_git_checkouts(stack)
+    if on_disk == "git":
+        (stack / "modules" / OC / ".git").mkdir(parents=True)
+    elif on_disk == "plain":
+        (stack / "modules" / OC).mkdir(parents=True)
+    revs = {} if manifest_rev is None else {OC: manifest_rev}
+    archive = _make_archive(tmp_path, manifest=_guard_manifest(**revs))
+    bind = tmp_path / "bin"; bind.mkdir()
+    logf = tmp_path / "docker.log"
+    _stateful_docker_stub(bind)
+    _git_stub(bind)
+    r = _run(stack, archive, bind, logf, extra_env={"DOCKER_STATE_FILE": str(tmp_path / "state")}, guard=True)
+    return r, logf
+
+
+def test_dr_restore_matches_mod_ollama_chat_absent_from_archive_and_stack(tmp_path):
+    r, _ = _oc_guard(tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert OC not in r.stderr
+
+
+def test_dr_restore_matches_mod_ollama_chat_at_the_same_revision_on_both_sides(tmp_path):
+    r, _ = _oc_guard(tmp_path, manifest_rev="5" * 40, on_disk="git")
+    assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("manifest_rev,on_disk,expected", [
+    ("5" * 40, None, "mod-ollama-chat: archive 555555555555 / stack absent"),
+    (None, "git", "mod-ollama-chat: archive absent / stack present"),
+    (None, "plain", "mod-ollama-chat: archive absent / stack present"),
+    ("6" * 40, "git", "mod-ollama-chat: archive 666666666666 / stack 555555555555"),
+    ("unknown", "git", "mod-ollama-chat: archive unknown / stack 555555555555"),
+    ("unknown", None, "mod-ollama-chat: archive unknown / stack absent"),
+    ("5" * 40, "plain", "mod-ollama-chat: archive 555555555555 / stack unknown"),
+])
+def test_dr_restore_refuses_mod_ollama_chat_on_one_side_only_or_unknown(tmp_path, manifest_rev, on_disk, expected):
+    r, logf = _oc_guard(tmp_path, manifest_rev=manifest_rev, on_disk=on_disk)
+    assert r.returncode == 1
+    assert expected in r.stderr
+    assert not logf.exists(), "the guard precedes every docker call"
 
 
 def test_dr_restore_logs_when_the_admin_data_dir_is_missing(tmp_path):

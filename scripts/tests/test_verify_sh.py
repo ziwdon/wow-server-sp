@@ -499,6 +499,61 @@ def test_unpinned_checkouts_fail(tmp_path):
     assert f"pinned {core_rev[:12]}" in r.stdout
 
 
+def _pinned_revs() -> dict[str, str]:
+    versions = (Path(__file__).resolve().parents[1] / "upstream-versions.env").read_text()
+    return dict(line.split("=", 1) for line in versions.splitlines() if "=" in line and not line.startswith("#"))
+
+
+def _fake_git_heads(stack: Path, bind: Path, heads: dict[str, str]) -> None:
+    """Replace git with a stub answering `git -C DIR ... rev-parse HEAD` from DIR/.fake-head."""
+    for rel, rev in heads.items():
+        (stack / rel).mkdir(parents=True, exist_ok=True)
+        (stack / rel / ".fake-head").write_text(rev + "\n")
+    (bind / "git").unlink(missing_ok=True)
+    _executable(bind / "git", """#!/bin/bash
+if [ "$1" = -C ] && [[ " $* " == *" rev-parse HEAD "* ]] && [ -f "$2/.fake-head" ]; then read -r head < "$2/.fake-head"; echo "$head"; exit 0; fi
+exit 1
+""")
+
+
+FIVE_DIRS = {
+    ".": "AC_CORE_REV", "modules/mod-playerbots": "MOD_PLAYERBOTS_REV", "modules/mod-ah-bot-plus": "MOD_AHBOT_REV",
+    "modules/mod-individual-progression": "MOD_IP_REV", "modules/mod-ollama-chat": "MOD_OLLAMA_CHAT_REV",
+}
+
+
+def test_check_24_passes_five_checkouts_at_their_pins(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    pins = _pinned_revs()
+    _fake_git_heads(stack, bind, {rel: pins[key] for rel, key in FIVE_DIRS.items()})
+    r = _run(stack, bind)
+    for label, key in (("core", "AC_CORE_REV"), ("mod-playerbots", "MOD_PLAYERBOTS_REV"),
+                       ("mod-ah-bot-plus", "MOD_AHBOT_REV"),
+                       ("mod-individual-progression", "MOD_IP_REV"), ("mod-ollama-chat", "MOD_OLLAMA_CHAT_REV")):
+        assert f"[OK] {label} at pinned revision {pins[key][:12]}" in r.stdout, label
+    assert "not installed (run the upgrade cutover)" not in r.stdout
+
+
+def test_check_24_fails_clearly_on_a_four_repo_stack_without_mod_ollama_chat(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    pins = _pinned_revs()
+    _fake_git_heads(stack, bind, {rel: pins[key] for rel, key in FIVE_DIRS.items() if "ollama" not in rel})
+    r = _run(stack, bind)
+    assert "[FAIL] mod-ollama-chat: not installed (run the upgrade cutover)" in r.stdout
+    assert "mod-ollama-chat is at" not in r.stdout
+    assert f"[OK] mod-individual-progression at pinned revision {pins['MOD_IP_REV'][:12]}" in r.stdout
+    # Check 26 still runs after it (the load succeeded).
+    assert "client data v20.0 matches the pin" in r.stdout
+    _assert_complete_summary(r)
+
+
+def test_check_24_reports_an_empty_mod_ollama_chat_dir_as_an_unknown_head(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    (stack / "modules" / "mod-ollama-chat").mkdir(parents=True)
+    r = _run(stack, bind)
+    assert "[FAIL] mod-ollama-chat is at unknown" in r.stdout
+
+
 AI_SECRET = "sk-ant-test-SECRET"
 AI_GEN_401 = "[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 812ms): HTTP 401: invalid x-api-key"
 AI_CRED = (

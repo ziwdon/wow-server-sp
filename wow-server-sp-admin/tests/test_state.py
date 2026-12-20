@@ -8,12 +8,13 @@ def _setup_state(tmp_path: Path, admin_content: str = "services:\n  ac-worldserv
     """Create minimal dist files and call init_state. Returns admin_yml path."""
     dist = tmp_path / "dist"
     dist.mkdir()
-    # All four dist files must exist; empty content is fine for cache tests.
+    # All five dist files exist; empty content is fine for cache tests.
     for name in [
         "worldserver.conf.dist",
         "playerbots.conf.dist",
         "mod_ahbot.conf.dist",
         "individualProgression.conf.dist",
+        "mod_ollama_chat.conf.dist",
     ]:
         (dist / name).write_text("")
 

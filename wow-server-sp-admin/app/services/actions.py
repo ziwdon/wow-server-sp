@@ -603,14 +603,27 @@ REVISION_DIRS = {
     "mod-playerbots": "modules/mod-playerbots",
     "mod-ah-bot-plus": "modules/mod-ah-bot-plus",
     "mod-individual-progression": "modules/mod-individual-progression",
+    "mod-ollama-chat": "modules/mod-ollama-chat",
 }
+# Modules a stack may not have yet: the upgrade cutover adds them, and
+# backup.sh leaves them out of git_revisions while the dir does not exist.
+# "Absent from the manifest and absent on disk" is a match; one side only is a
+# mismatch; unknown still fails closed. Keep in sync with restore-azerothcore.sh.
+OPTIONAL_REVISION_KEYS = frozenset({"mod-ollama-chat"})
+ABSENT = "absent"
 
 
 def current_stack_revisions(ac_stack: Path) -> dict[str, str]:
-    """HEAD of the core and each module checkout; "unknown" when unreadable."""
+    """HEAD of the core and each module checkout; "unknown" when unreadable.
+
+    An optional module whose dir does not exist at all is ``"absent"``.
+    """
     out: dict[str, str] = {}
     for key, rel in REVISION_DIRS.items():
         repo = ac_stack / rel
+        if key in OPTIONAL_REVISION_KEYS and not os.path.lexists(repo):
+            out[key] = ABSENT
+            continue
         rev = ""
         # Only a checkout with its own .git (file or dir) counts: git would
         # otherwise walk up and report a parent repo's HEAD for a plain directory.
@@ -639,6 +652,16 @@ def revision_mismatch(manifest: dict, current: dict[str, str]) -> str | None:
         archived = {}
     for key in REVISION_DIRS:
         want, have = archived.get(key), current.get(key)
+        if key in OPTIONAL_REVISION_KEYS:
+            in_archive, on_disk = key in archived, have != ABSENT
+            if not in_archive and not on_disk:
+                continue
+            if not in_archive:
+                return (f"archive has no {key} but the server has it installed; cross-version restores "
+                        "are host-only: scripts/restore-azerothcore.sh after checking out the archive's revisions")
+            if not on_disk:
+                return (f"archive was taken with {key} but the server does not have it; cross-version restores "
+                        "are host-only: scripts/restore-azerothcore.sh after checking out the archive's revisions")
         if not isinstance(want, str) or want in ("", "unknown") or have in (None, "", "unknown"):
             return (f"cannot confirm the {key} revision of this archive; restore it with "
                     "scripts/restore-azerothcore.sh (--allow-version-mismatch accepts unknown revisions)")

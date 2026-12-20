@@ -483,11 +483,25 @@ dirs = {
     "mod-playerbots": "modules/mod-playerbots",
     "mod-ah-bot-plus": "modules/mod-ah-bot-plus",
     "mod-individual-progression": "modules/mod-individual-progression",
+    "mod-ollama-chat": "modules/mod-ollama-chat",
 }
+# Modules a stack may not have yet (added by a later upgrade cutover; backup.sh
+# omits them when absent): "absent from the manifest and absent on disk" is a
+# match, absent on one side only is a mismatch, and unknown still fails closed.
+optional = {"mod-ollama-chat"}
 archived = manifest.get("git_revisions") or {}
 problems = []
 for key, rel in dirs.items():
     repo = f"{stack}/{rel}"
+    if key in optional:
+        in_archive = key in archived
+        on_disk = os.path.lexists(repo)
+        if not in_archive and not on_disk:
+            continue
+        if not in_archive or not on_disk:
+            shown_archive = (archived.get(key) or "unknown")[:12] if in_archive else "absent"
+            problems.append(f"{key}: archive {shown_archive} / stack {'present' if on_disk else 'absent'}")
+            continue
     current = "unknown"
     # Only a checkout with its own .git (file or dir) counts: git would
     # otherwise walk up and report a parent repo's HEAD for a plain directory.

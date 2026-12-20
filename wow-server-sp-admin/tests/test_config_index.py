@@ -226,3 +226,37 @@ def test_flat_comment_does_not_bleed_across_blank_line(tmp_path):
     assert entries["Foo.KeyB"].comment == "", (
         "KeyB is separated by a blank line and should not inherit KeyA's comment"
     )
+
+
+def _four_required_dists(dist: Path) -> None:
+    (dist / "worldserver.conf.dist").write_text("PlayerLimit = 1000\n")
+    (dist / "playerbots.conf.dist").write_text("Playerbots.Enabled = 1\n")
+    (dist / "mod_ahbot.conf.dist").write_text("AuctionHouseBot.DEBUG = 0\n")
+    (dist / "individualProgression.conf.dist").write_text("IndividualProgression.Enable = 1\n")
+
+
+def test_dist_file_names_include_mod_ollama_chat_last():
+    from app.services.config_index import DIST_FILE_NAMES
+
+    assert DIST_FILE_NAMES == (
+        "worldserver.conf.dist", "playerbots.conf.dist", "mod_ahbot.conf.dist",
+        "individualProgression.conf.dist", "mod_ollama_chat.conf.dist",
+    )
+
+
+def test_build_key_index_indexes_the_mod_ollama_chat_dist(tmp_path):
+    _four_required_dists(tmp_path)
+    (tmp_path / "mod_ollama_chat.conf.dist").write_text("# Provider\nOllamaChat.Provider = ollama\n")
+    index = build_key_index(tmp_path)
+    assert index["OllamaChat.Provider"].source_file == "mod_ollama_chat.conf.dist"
+    assert index["OllamaChat.Provider"].env_var == "AC_OLLAMA_CHAT_PROVIDER"
+    assert "PlayerLimit" in index
+
+
+def test_build_key_index_tolerates_a_missing_mod_ollama_chat_dist(tmp_path, caplog):
+    _four_required_dists(tmp_path)
+    with caplog.at_level("WARNING"):
+        index = build_key_index(tmp_path)
+    assert set(index) == {"PlayerLimit", "Playerbots.Enabled", "AuctionHouseBot.DEBUG",
+                          "IndividualProgression.Enable"}
+    assert "mod_ollama_chat.conf.dist" in caplog.text
