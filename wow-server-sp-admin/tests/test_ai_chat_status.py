@@ -623,7 +623,7 @@ def _usage(cost=3.4249, requests=12, unpriced=(), updated=T0 + timedelta(hours=3
 
 
 def _card(state, usage=None, **kw):
-    return acs.card_view(_status(state, **kw), _usage() if usage is None else usage)
+    return acs.card_view(_status(state, **kw), _usage() if usage is None else usage, now=T0 + timedelta(hours=4))
 
 
 def test_card_badges_and_lines_for_each_state():
@@ -648,7 +648,7 @@ def test_card_badges_and_lines_for_each_state():
     assert cases["red"][0]["line_title"] == "Last failure 12:55 UTC: network error"
     assert cases["key_unusable"][0]["line_title"] == acs.KEY_UNUSABLE_HINT
     assert cases["ok"][0]["line_title"] is None
-    none = acs.card_view(None, None)
+    none = acs.card_view(None, None, now=T0)
     assert (none["badge"], none["line"], none["cost"]) == ("UNKNOWN", "Status unknown", "—")
 
 
@@ -659,7 +659,6 @@ def test_card_cost_is_an_estimate():
     for text in ("Estimate", "since 2026-12-20", "list prices", "console.anthropic.com", "12 requests this month"):
         assert text in title
     assert _card("ok", _usage(cost=0.004))["cost"] == "< $0.01"
-    assert _card("ok", _usage(cost=0.0, requests=0))["cost"] == "≈ $0.00"
     assert "1 request this month" in _card("ok", _usage(requests=1))["cost_title"]
     unpriced = _card("ok", _usage(unpriced=("claude-future-9",)))
     assert unpriced["cost"] == "≈ $3.42+"
@@ -738,7 +737,7 @@ def test_card_route_states_never_show_the_key_or_a_provider_message(tmp_path, ca
     body = response.text
     for text in expected:
         assert text in body
-    assert "≈ $0.00" in body
+    assert "$0.00" in body
     assert "this month · est." in body
     assert SECRET not in body
     assert PROVIDER_MESSAGE not in body
@@ -894,3 +893,21 @@ def test_a_new_boot_counts_its_log_even_with_an_old_cursor(tmp_path):
     again, led = _usage_scanner(tmp_path, log)  # admin restarted too
     again.tick(later)
     assert led.view().requests == 3
+
+
+def test_card_says_when_a_failure_time_is_approximate():
+    seen = T0 + timedelta(hours=2, minutes=55)
+    card = _card("red", count=1, last_reason="network error", last_seen=seen, approximate=True)
+    assert card["line_title"] == "Last failure 12:55 UTC (approximate: found after an admin restart): network error"
+
+
+def test_card_shows_the_date_of_an_old_update():
+    old = _usage(updated=T0 - timedelta(days=3))
+    card = acs.card_view(_status("not_running"), old, now=T0)
+    assert card["line"] == "World server not running · updated 2026-12-17 10:00 UTC"
+    today = acs.card_view(_status("ok"), _usage(updated=T0), now=T0 + timedelta(hours=1))
+    assert today["line"] == "Updated 10:00 UTC"
+
+
+def test_an_empty_month_is_exactly_zero():
+    assert _card("ok", _usage(cost=0.0, requests=0))["cost"] == "$0.00"

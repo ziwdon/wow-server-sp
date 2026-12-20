@@ -69,7 +69,7 @@ Every `OllamaChat.*` key (about 330) is editable on the admin Settings page (sou
 - Haiku 5.5: $0.10 per million input tokens, $0.50 per million output tokens (prompts up to 100K tokens). A reply is roughly 2,000 input + 150 visible output tokens ≈ **$0.28 per 1,000 replies**, plus the model's thinking tokens (billed as output; measure them with the smoke test below). Ambient chatter while playing adds an estimated $1–3 per month. Expected total: a few dollars a month for two players.
 - **Spend cap: set a $10/month limit in the Anthropic Console** (console.anthropic.com → limits). Nothing in this repo enforces a dollar limit. When the cap is reached the API answers with an HTTP 400 naming the usage limit or the credit balance (sometimes 402 or 429), and the AI chat card and Check 28 show `spend limit or rate limit`.
 - Levers in the admin Settings page, cheapest first to give up: `OllamaChat.EnableRandomChatter = 0`; then `EnableGuildRandomAmbientChatter = 0` and `EnableGuildEventChatter = 0`; then `EnableEventChatter = 0`; then a lower `OllamaChat.RateLimit.GlobalPerMinute`. If `/say` feels crowded: lower `PlayerReplyChance.Say` or set `MaxBotsToPick = 1`. Each change is an Apply (world-server restart).
-- Watch usage in the Console for the first week.
+- Watch usage in the Console for the first week. The dashboard's AI Chat card shows a running estimate of this month's cost (see below).
 
 ## Turning It On
 
@@ -85,7 +85,7 @@ Every `OllamaChat.*` key (about 330) is editable on the admin Settings page (sou
 4. **Switch it on** — one of:
    - **Admin Settings:** search `OllamaChat.Enable`, set `1`, **Apply**. That writes `AC_OLLAMA_CHAT_ENABLE=1` to `docker-compose.admin.yml` and restarts the world server; the restart recreates the container, which then reads the key file.
    - **During the upgrade cutover that adds the module:** `./scripts/upgrade-azerothcore.sh cutover --previous-repo-rev REV --pin AC_OLLAMA_CHAT_ENABLE=1 …` (rehearse with the same `--pin` set). With that pin the preflight FAILs unless the key file exists, is readable, is owned by you, has mode 600 and sits in a mode-700 `secrets/`. The rehearsal never gets the key.
-5. **Check:** talk to a bot in party chat; the dashboard's AI Chat card should read `Working — no failures since the server started`. In-game (GM account) or on the console: `.ollama status` (`ollama status` on the console) shows the provider, model, whether a key is set (never the key), HTTPS support, queue and the last error.
+5. **Check:** talk to a bot in party chat; the dashboard's AI Chat card should show `ON` and, within a minute, a non-zero cost estimate (needs the usage patch, see the AI Chat card section). In-game (GM account) or on the console: `.ollama status` (`ollama status` on the console) shows the provider, model, whether a key is set (never the key), HTTPS support, queue and the last error.
 
 **Changing the key** (rotation): edit the file, then press **Restart** on the dashboard (or `cd /opt/stacks/azerothcore && docker compose up -d ac-worldserver`). Compose sees the changed environment and recreates the world server with the new key.
 
@@ -110,21 +110,23 @@ Every `OllamaChat.*` key (about 330) is editable on the admin Settings page (sou
 
 ## Dashboard: AI Chat Card
 
-Read-only card next to the others on the dashboard (refreshes every 60 s). It reads the current boot's `Server.log`: the module logs every failure to `module.ollamachat`, which on this server goes to the console and `Server.log` only, **never `Errors.log`** — so the Errors banner and Check 16 stay green while every bot is silent. This card (and Check 28) is where a chat failure shows.
+Read-only card next to the others on the dashboard (refreshes every 60 s): a status badge, this month's **estimated** cost and the time of the last update. It reads the current boot's `Server.log`: the module logs every failure to `module.ollamachat`, which on this server goes to the console and `Server.log` only, **never `Errors.log`** — so the Errors banner and Check 16 stay green while every bot is silent. This card (and Check 28) is where a chat failure shows.
 
-| Card text | Colour | Meaning |
+| Badge | Bottom line | Meaning |
 |---|---|---|
-| `Not installed` | grey | No `modules/mod-ollama-chat` (a stack not yet cut over to the five-repo pins) |
-| `World server not running` | grey | Press Start |
-| `Off` | grey | `OllamaChat.Enable = 0` |
-| `Key file unusable — fix it (one line, no quotes, no spaces)` | red | `secrets/ollama-chat.env` exists but is unreadable or not exactly one `AC_OLLAMA_CHAT_API_KEY=<key>` line: every Start, Restart and Apply fails until it is fixed (shown even when chat is off; only line shapes are checked, nothing is kept or shown) |
-| `Key file missing` | grey | Enabled, but `secrets/ollama-chat.env` does not exist |
-| `Working — no failures since the server started` | green | No failure lines this boot. The module logs no success lines, so this does not prove a reply was sent |
-| `<N> failures since the server started, last <HH:MM UTC> (<reason>)` | amber | The last failure is over 15 minutes old; it may have recovered |
-| `Failing — <N> failures, last <HH:MM UTC> (<reason>)` | red | Last failure under 15 minutes old, or the reason is `key rejected` / `no HTTPS support in this build` (those never recover by themselves) |
-| `Status unknown` | grey | Docker could not be asked, or `Server.log` is missing/unreadable (the reason is shown below) |
+| `ON` (green) | `Updated <HH:MM UTC>` | Enabled, no failure lines this boot. The module logs no success line, so this does not prove a reply was sent |
+| `ON` (green) | `<N> failures earlier · updated …` (amber) | The last failure is over 15 minutes old; it may have recovered. Hover the line for the time and reason |
+| `ERROR` (red) | `<reason> · updated …` | Last failure under 15 minutes old, or the reason is `key rejected` / `no HTTPS support in this build` (those never recover by themselves). Hover for the time |
+| `ERROR` (red) | `Key file unusable — fix it (one line, no quotes, no spaces)` | `secrets/ollama-chat.env` exists but is unreadable or not exactly one `AC_OLLAMA_CHAT_API_KEY=<key>` line: every Start, Restart and Apply fails until it is fixed (shown even when chat is off; only line shapes are checked, nothing is kept or shown) |
+| `ERROR` (red) | `Key file missing · updated …` | Enabled, but `secrets/ollama-chat.env` does not exist |
+| `OFF` (grey) | `Updated …` | `OllamaChat.Enable = 0` |
+| `OFF` (grey) | `World server not running · updated …` | Press Start |
+| `OFF` (grey) | `Not installed` | No `modules/mod-ollama-chat` |
+| `UNKNOWN` (grey) | the reason | Docker could not be asked, or `Server.log` is missing/unreadable |
 
-The reason may carry an HTTP status, e.g. `(key rejected, HTTP 401)`. Counts reset at every world-server start (the card ignores `Server.log` until the new boot has written it, so the previous session's failures are not shown again; it says `Status unknown` for those few seconds). Times are when the admin first saw the line (`Server.log` has no timestamps here); after an admin restart the card adds `Times approximate since admin restart <HH:MM UTC>`. The card shows `Check spend at console.anthropic.com` as a reminder; the admin never calls the Anthropic API. Raw log lines are never shown (a provider message is untrusted text): only the reason, count and status.
+The reason may carry an HTTP status, e.g. `key rejected, HTTP 401`. Failure counts reset at every world-server start (the card ignores `Server.log` until the new boot has written it). Times are when the admin saw the line (`Server.log` has no timestamps here); after an admin restart the failure tooltip says the time is approximate. The update time gets a date when it is not from today (the card stops updating while the world server is down). Raw log lines are never shown (a provider message is untrusted text): only the reason, count and status.
+
+**Cost estimate (`≈ $3.42 this month · est.`).** A local module patch (`scripts/patches/mod-ollama-chat/0002-log-anthropic-token-usage.patch`) logs one line per billed Anthropic response — `[Ollama Chat] Usage (model <id>): input N, output N, cache write N, cache read N.` — and the admin adds those token counts up per UTC month in `azerothcore-admin/data/ai-chat-usage.json`, then prices them at list prices (`PRICES` in `app/services/ai_chat_usage.py`; Haiku 5.5: $0.10 / $0.50 per million input / output tokens). It counts only this server's chat traffic, makes no call to Anthropic and needs no extra key. Hover the amount for the basis, the date counting started and the number of requests. It is an estimate, not the bill: discounts and credits are unknown here, the usage logged in the last minute before a Stop or Restart is not read (the next boot clears `Server.log`), and a model missing from the price table is not priced (the amount gets a `+`). The Anthropic Console has the exact figure. `< $0.01` means a tiny non-zero amount; `—` means the estimate could not be read. If the admin cannot save the usage file the card adds a muted note.
 
 A reply that comes back empty (all thinking, no `[Ollama Chat]` line) cannot be counted: the bot just stays silent. With `ThinkMode = off` (shipped) Claude does not think, so this should not happen; under `auto`/`on` the smoke test (`--think-mode auto|on`) is how it is caught.
 

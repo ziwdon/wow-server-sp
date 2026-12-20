@@ -645,10 +645,19 @@ def _reason_text(status: AiChatStatus) -> str:
     return reason
 
 
-def _with_updated(prefix: str | None, usage: Any) -> str:
-    """``<prefix> · updated HH:MM UTC`` (or ``Updated …`` alone); ``not updated yet`` before a scan."""
+def _with_updated(prefix: str | None, usage: Any, now: datetime) -> str:
+    """``<prefix> · updated HH:MM UTC`` (or ``Updated …`` alone); ``not updated yet`` before a scan.
+
+    The date is added when the update is not from today (UTC): the scan stops while the world
+    server is down, so a stopped server can show a days-old update.
+    """
     updated_at = getattr(usage, "updated_at", None)
-    when = f"updated {_hhmm(updated_at)}" if updated_at is not None else "not updated yet"
+    if updated_at is None:
+        when = "not updated yet"
+    elif updated_at.astimezone(timezone.utc).date() != now.astimezone(timezone.utc).date():
+        when = "updated " + updated_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    else:
+        when = f"updated {_hhmm(updated_at)}"
     return f"{prefix} · {when}" if prefix else when[0].upper() + when[1:]
 
 
@@ -656,7 +665,9 @@ def _cost_text(usage: Any) -> tuple[str, str]:
     if usage is None:
         return "—", "Cost estimate unavailable"
     cost = usage.cost_usd
-    if 0 < cost < 0.005:
+    if cost == 0:
+        text = "$0.00"
+    elif cost < 0.005:
         text = "< $0.01"
     else:
         text = f"≈ ${cost:.2f}"
@@ -674,7 +685,7 @@ def _cost_text(usage: Any) -> tuple[str, str]:
     return text, title
 
 
-def card_view(status: AiChatStatus | None, usage: Any = None) -> dict:
+def card_view(status: AiChatStatus | None, usage: Any = None, now: datetime | None = None) -> dict:
     """What the card shows: ``badge`` (ON/ERROR/OFF/UNKNOWN), ``badge_tone`` (on/bad/off),
     ``cost`` + ``cost_title`` (this month's estimate), ``line`` + ``line_tone`` (""/red/amber)
     + ``line_title``, and ``note``. ``usage`` is an ``ai_chat_usage.UsageView`` or ``None``.
@@ -682,6 +693,7 @@ def card_view(status: AiChatStatus | None, usage: Any = None) -> dict:
     Built from the reason, the count, the HTTP status, times and token totals only, never from a
     log line.
     """
+    now = now or utcnow()
     cost, cost_title = _cost_text(usage)
     view = {
         "badge": "UNKNOWN", "badge_tone": "off", "cost": cost, "cost_title": cost_title,
@@ -692,24 +704,25 @@ def card_view(status: AiChatStatus | None, usage: Any = None) -> dict:
         return view
     state = status.state
     if state == "ok":
-        view.update(badge="ON", badge_tone="on", line=_with_updated(None, usage))
+        view.update(badge="ON", badge_tone="on", line=_with_updated(None, usage, now))
     elif state in ("amber", "red") and status.last_seen is not None:
-        last = f"Last failure {_hhmm(status.last_seen)}: {_reason_text(status)}"
+        approx = " (approximate: found after an admin restart)" if status.approximate else ""
+        last = f"Last failure {_hhmm(status.last_seen)}{approx}: {_reason_text(status)}"
         if state == "amber":
             view.update(badge="ON", badge_tone="on", line_tone="amber", line_title=last,
-                        line=_with_updated(f"{_failures(status.count)} earlier", usage))
+                        line=_with_updated(f"{_failures(status.count)} earlier", usage, now))
         else:
             view.update(badge="ERROR", badge_tone="bad", line_tone="red", line_title=last,
-                        line=_with_updated(_reason_text(status), usage))
+                        line=_with_updated(_reason_text(status), usage, now))
     elif state == "key_unusable":
         view.update(badge="ERROR", badge_tone="bad", line=KEY_UNUSABLE_VALUE, line_tone="red",
                     line_title=KEY_UNUSABLE_HINT)
     elif state == "key_missing":
-        view.update(badge="ERROR", badge_tone="bad", line_tone="red", line=_with_updated("Key file missing", usage))
+        view.update(badge="ERROR", badge_tone="bad", line_tone="red", line=_with_updated("Key file missing", usage, now))
     elif state == "off":
-        view.update(badge="OFF", line=_with_updated(None, usage))
+        view.update(badge="OFF", line=_with_updated(None, usage, now))
     elif state == "not_running":
-        view.update(badge="OFF", line=_with_updated("World server not running", usage))
+        view.update(badge="OFF", line=_with_updated("World server not running", usage, now))
     elif state == "not_installed":
         view.update(badge="OFF", line="Not installed")
     else:
