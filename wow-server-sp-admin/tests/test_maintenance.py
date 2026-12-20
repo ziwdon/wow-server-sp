@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.services.maintenance import (
+    SAFE_CONFIG,
     MaintenanceConfig,
     DueJob,
     MaintenanceLogEntry,
@@ -19,13 +20,15 @@ from app.services.actions import ActionResult
 UTC = dt.timezone.utc
 
 
-def test_default_config_is_safe_and_utc_hours(tmp_path):
+def test_default_config_is_the_live_schedule_in_utc_hours(tmp_path):
+    # No maintenance.json yet (fresh admin): the daily 05:00 UTC restart this
+    # server runs, and no stop/start window.
     store = MaintenanceStore(tmp_path)
 
     cfg = store.load_config()
 
-    assert cfg.restart_enabled is False
-    assert cfg.restart_hour_utc == 4
+    assert cfg.restart_enabled is True
+    assert cfg.restart_hour_utc == 5
     assert cfg.window_enabled is False
     assert cfg.window_stop_hour_utc == 3
     assert cfg.window_start_hour_utc == 8
@@ -56,7 +59,7 @@ def test_corrupt_config_is_quarantined_and_disables_scheduled_jobs(tmp_path):
 
     scheduler.tick(dt.datetime(2026, 6, 12, 4, 0, tzinfo=UTC))
 
-    assert store.load_config() == MaintenanceConfig()
+    assert store.load_config() == SAFE_CONFIG
     assert store.degradation_diagnostic() == (
         "Maintenance state is corrupt and was preserved as maintenance.json.corrupt. "
         "Save maintenance settings to repair it."
@@ -78,7 +81,7 @@ def test_corrupt_config_reports_when_preservation_cannot_complete(tmp_path, monk
 
     monkeypatch.setattr("app.services.maintenance.os.link", fail_config_quarantine)
 
-    assert store.load_config() == MaintenanceConfig()
+    assert store.load_config() == SAFE_CONFIG
 
     assert store.degradation_diagnostic() == (
         "Maintenance state is corrupt but could not be preserved; "
@@ -100,7 +103,7 @@ def test_unreadable_config_is_disabled_and_reports_repair_guidance(tmp_path, mon
 
     monkeypatch.setattr(Path, "read_text", fail_config_read)
 
-    assert store.load_config() == MaintenanceConfig()
+    assert store.load_config() == SAFE_CONFIG
     assert MaintenanceScheduler(store, runner=Mock()).due_jobs(
         dt.datetime(2026, 6, 12, 4, 0, tzinfo=UTC)
     ) == []
@@ -115,7 +118,7 @@ def test_schema_invalid_config_is_disabled_and_reports_repair_guidance(tmp_path)
     broken = '{"restart_enabled": "yes"}'
     store.config_path.write_text(broken)
 
-    assert store.load_config() == MaintenanceConfig()
+    assert store.load_config() == SAFE_CONFIG
     assert MaintenanceScheduler(store, runner=Mock()).due_jobs(
         dt.datetime(2026, 6, 12, 4, 0, tzinfo=UTC)
     ) == []
@@ -133,11 +136,11 @@ def test_preexisting_quarantine_is_never_overwritten_and_stays_disabled(tmp_path
     store.config_path.write_text(broken)
     store.corrupt_path.write_text(preserved)
 
-    assert store.load_config() == MaintenanceConfig()
+    assert store.load_config() == SAFE_CONFIG
 
     assert store.config_path.read_text() == broken
     assert store.corrupt_path.read_text() == preserved
-    assert MaintenanceStore(tmp_path).load_config() == MaintenanceConfig()
+    assert MaintenanceStore(tmp_path).load_config() == SAFE_CONFIG
     assert store.degradation_diagnostic() == (
         "Maintenance state is corrupt and maintenance.json.corrupt already exists; "
         "maintenance.json was left in place. Save maintenance settings to repair it."
@@ -157,12 +160,12 @@ def test_marker_persistence_failure_restores_corrupt_source_for_next_load(tmp_pa
 
     monkeypatch.setattr("app.services.maintenance.os.replace", fail_outcome_marker_replace)
 
-    assert store.load_config() == MaintenanceConfig()
+    assert store.load_config() == SAFE_CONFIG
 
     assert store.config_path.read_text() == broken
     assert store.corrupt_path.read_text() == broken
     reloaded = MaintenanceStore(tmp_path)
-    assert reloaded.load_config() == MaintenanceConfig()
+    assert reloaded.load_config() == SAFE_CONFIG
     assert "Save maintenance settings to repair it." in reloaded.degradation_diagnostic()
 
 
@@ -186,18 +189,18 @@ def test_marker_persistence_failure_keeps_source_without_restoration(tmp_path, m
     monkeypatch.setattr("app.services.maintenance.os.link", reject_source_restoration)
     monkeypatch.setattr("app.services.maintenance.os.replace", fail_outcome_marker_replace)
 
-    assert store.load_config() == MaintenanceConfig()
+    assert store.load_config() == SAFE_CONFIG
     assert store.config_path.read_text() == broken
 
     reloaded = MaintenanceStore(tmp_path)
-    assert reloaded.load_config() == MaintenanceConfig()
+    assert reloaded.load_config() == SAFE_CONFIG
     assert "Maintenance state is corrupt" in reloaded.degradation_diagnostic()
 
 
 def test_save_repairs_degraded_state_and_allows_scheduling_again(tmp_path):
     store = MaintenanceStore(tmp_path)
     store.config_path.write_text("{not json")
-    assert store.load_config() == MaintenanceConfig()
+    assert store.load_config() == SAFE_CONFIG
     repaired = MaintenanceConfig(restart_enabled=True, restart_hour_utc=4)
 
     store.save_config(repaired)
@@ -521,3 +524,12 @@ async def test_scheduler_start_is_idempotent_and_stop_cancels_task(tmp_path):
     assert scheduler._task is task
     await scheduler.stop()
     assert scheduler._task is None
+
+
+def test_safe_config_runs_no_scheduled_job():
+    assert SAFE_CONFIG.restart_enabled is False
+    assert SAFE_CONFIG.window_enabled is False
+
+
+def test_missing_keys_take_the_defaults():
+    assert MaintenanceConfig.from_dict({}) == MaintenanceConfig()

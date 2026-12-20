@@ -140,7 +140,8 @@ transaction_isolation = READ-COMMITTED
 
 The installer creates this file in Phase 2.5 with a heredoc. It contains:
 - All static AC_* env vars
-- All prompt-substituted values (playerbot count, map threads, PvP, XP rates)
+- All prompt-substituted values (playerbot count, map threads, PvP, XP rates; the XP-rate profile also sets pet, battleground, Dungeon Finder quest, quest/bonus money and battleground reputation rates)
+- The owner-tuned gameplay defaults (since 2026-12-20, the live server's values): bot activity/behaviour, quality-of-life (all flight paths, dual spec at 30, free talent resets, no Deserter), Dungeon Finder, respawn floor, `PlayerSave.Stats.MinLevel = 1`, and the mod-individual-progression tuning (group rules, level-60 bot accounts, Classic/TBC power and healing, Classic PvP rank kills)
 - Only managed env vars (unknown keys are silently dropped by AC)
 
 **Never edit this file to add env vars that don't map to real AC config keys.** Verify new keys in the pinned checkout's `.conf.dist` files (`docs/configs/*.conf.dist` may be stale).

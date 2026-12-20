@@ -29,8 +29,10 @@ class MaintenanceLogEntry:
 
 @dataclass(frozen=True)
 class MaintenanceConfig:
-    restart_enabled: bool = False
-    restart_hour_utc: int = 4
+    # Defaults = this server's live schedule (2026-12-20): a daily restart at
+    # 05:00 UTC. It never starts a world server that is not running.
+    restart_enabled: bool = True
+    restart_hour_utc: int = 5
     window_enabled: bool = False
     window_stop_hour_utc: int = 3
     window_start_hour_utc: int = 8
@@ -61,13 +63,17 @@ class MaintenanceConfig:
             raise ValueError("last_runs must map strings to strings")
 
         return cls(
-            restart_enabled=bool_value("restart_enabled", False),
-            restart_hour_utc=hour_value("restart_hour_utc", 4),
+            restart_enabled=bool_value("restart_enabled", cls.restart_enabled),
+            restart_hour_utc=hour_value("restart_hour_utc", cls.restart_hour_utc),
             window_enabled=bool_value("window_enabled", False),
             window_stop_hour_utc=hour_value("window_stop_hour_utc", 3),
             window_start_hour_utc=hour_value("window_start_hour_utc", 8),
             last_runs=dict(last_runs),
         )
+
+
+# What an unreadable maintenance.json falls back to: no scheduled job runs.
+SAFE_CONFIG = MaintenanceConfig(restart_enabled=False, window_enabled=False)
 
 
 @dataclass(frozen=True)
@@ -87,8 +93,11 @@ class MaintenanceStore:
         self._diagnostic: str | None = None
 
     def load_config(self) -> MaintenanceConfig:
+        # A missing file means a fresh admin: the defaults (daily restart on).
+        # An unreadable or invalid one runs nothing (SAFE_CONFIG) until the
+        # owner saves the schedule again.
         if self.degradation_diagnostic() is not None:
-            return MaintenanceConfig()
+            return SAFE_CONFIG
         try:
             raw = json.loads(self.config_path.read_text())
             cfg = MaintenanceConfig.from_dict(raw)
@@ -98,13 +107,13 @@ class MaintenanceStore:
             return MaintenanceConfig()
         except (OSError, UnicodeDecodeError):
             self._degrade_corrupt_config("could not be read")
-            return MaintenanceConfig()
+            return SAFE_CONFIG
         except json.JSONDecodeError:
             self._degrade_corrupt_config("is corrupt")
-            return MaintenanceConfig()
+            return SAFE_CONFIG
         except (TypeError, ValueError):
             self._degrade_corrupt_config("is invalid")
-            return MaintenanceConfig()
+            return SAFE_CONFIG
 
     def save_config(self, cfg: MaintenanceConfig) -> None:
         self.validate(cfg)

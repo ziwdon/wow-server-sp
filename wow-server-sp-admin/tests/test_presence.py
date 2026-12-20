@@ -151,8 +151,10 @@ def test_snapshot_is_a_copy():
 # --- PresenceStore: presence.json in ADMIN_DATA_DIR ---
 
 
-def test_store_defaults_to_disabled(tmp_path):
-    assert PresenceStore(tmp_path).load_config() == PresenceConfig(announce_enabled=False)
+def test_store_defaults_to_enabled(tmp_path):
+    # No presence.json yet (fresh admin): announcements on, as on this server.
+    assert PresenceStore(tmp_path).load_config() == PresenceConfig(announce_enabled=True)
+    assert PresenceConfig.from_dict({}) == PresenceConfig(announce_enabled=True)
 
 
 def test_store_round_trips(tmp_path):

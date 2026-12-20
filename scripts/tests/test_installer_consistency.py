@@ -1,6 +1,7 @@
 """Regression guards for duplicated installer/verification conventions."""
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -363,3 +364,144 @@ def test_no_pre_rename_playerbots_names_remain():
         assert "AC_AI_PLAYERBOT_" not in text
         assert "AiPlayerbot." not in text
     assert 'PLAYERBOT_COUNT="${AC_PLAYERBOTS_MIN_RANDOM_BOTS:-1500}"' in INSTALL
+
+
+# --- Live-tuned settings are the fresh-install defaults (2026-12-20) ---------
+# The owner tuned these in the admin app (docker-compose.admin.yml) after the
+# install; a fresh install now writes them into docker-compose.override.yml.
+
+LIVE_TUNED_DEFAULTS = {
+    # mod-playerbots activation (changed from the earlier installer values)
+    "AC_PLAYERBOTS_BOT_ACTIVE_ALONE": "10",
+    "AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER": "0",
+    "AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD": "1",
+    "AC_RESPAWN_DYNAMIC_RATE_CREATURE": "15",
+    # mod-playerbots behaviour
+    "AC_PLAYERBOTS_BOT_ACTIVE_ALONE_SMART_SCALE_DIFF_LIMITFLOOR": "70",
+    "AC_PLAYERBOTS_ITERATIONS_PER_TICK": "20",
+    "AC_PLAYERBOTS_REACT_DELAY": "50",
+    "AC_PLAYERBOTS_GLOBAL_COOLDOWN": "300",
+    "AC_PLAYERBOTS_DISABLE_DEATH_KNIGHT_LOGIN": "1",
+    "AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL": "60",
+    "AC_PLAYERBOTS_RANDOM_BOT_MIN_LEVEL_CHANCE": "0.05",
+    "AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL_CHANCE": "0.05",
+    "AC_PLAYERBOTS_RANDOM_BOT_XPRATE": "0.1",
+    "AC_PLAYERBOTS_USE_GROUND_MOUNT_AT_MIN_LEVEL": "40",
+    "AC_PLAYERBOTS_USE_FAST_GROUND_MOUNT_AT_MIN_LEVEL": "60",
+    "AC_PLAYERBOTS_USE_FLY_MOUNT_AT_MIN_LEVEL": "70",
+    "AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_OUTDOOR_PVP": "20",
+    "AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_TRAVEL_FLIGHT": "0",
+    # core worldserver
+    "AC_ALL_FLIGHT_PATHS": "1",
+    "AC_MIN_DUAL_SPEC_LEVEL": "30",
+    "AC_NO_RESET_TALENTS_COST": "1",
+    "AC_BATTLEGROUND_CAST_DESERTER": "0",
+    "AC_BATTLEGROUND_GIVE_XPFOR_KILLS": "1",
+    "AC_DUNGEON_FINDER_CAST_DESERTER": "0",
+    "AC_DUNGEON_FINDER_DUNGEON_SELECTION_COOLDOWN": "45",
+    "AC_DUNGEON_FINDER_OPTIONS_MASK": "5",
+    "AC_PLAYER_SAVE_STATS_MIN_LEVEL": "1",
+    "AC_RESPAWN_DYNAMIC_MINIMUM_CREATURE": "90",
+    # mod-individual-progression
+    "AC_INDIVIDUAL_PROGRESSION_ENFORCE_GROUP_RULES": "1",
+    "AC_INDIVIDUAL_PROGRESSION_BOT_ACCOUNTS_MAX_LEVEL": "60",
+    "AC_INDIVIDUAL_PROGRESSION_VANILLA_POWER_ADJUSTMENT": "0.6",
+    "AC_INDIVIDUAL_PROGRESSION_VANILLA_HEALING_ADJUSTMENT": "0.5",
+    "AC_INDIVIDUAL_PROGRESSION_TBCPOWER_ADJUSTMENT": "0.6",
+    "AC_INDIVIDUAL_PROGRESSION_TBCHEALING_ADJUSTMENT": "0.5",
+    **{f"AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_{rank}": kills for rank, kills in (
+        (2, "150"), (3, "200"), (4, "250"), (5, "300"), (6, "400"), (7, "500"), (8, "650"),
+        (9, "750"), (10, "850"), (11, "1000"), (12, "1500"), (13, "2000"), (14, "2500"))},
+}
+
+# What the x5 XP-rate profile (the prompt's default) writes beyond the 12 base
+# rates: exactly the live server's values.
+LIVE_XP5_EXTRAS = {
+    "AC_RATE_XP_PET": "5",
+    "AC_RATE_XP_BATTLEGROUND_KILL_AB": "5",
+    "AC_RATE_XP_BATTLEGROUND_KILL_AV": "3",
+    "AC_RATE_XP_BATTLEGROUND_KILL_EOTS": "5",
+    "AC_RATE_XP_BATTLEGROUND_KILL_IC": "5",
+    "AC_RATE_XP_BATTLEGROUND_KILL_SOTA": "5",
+    "AC_RATE_XP_BATTLEGROUND_KILL_WSG": "5",
+    "AC_RATE_XP_BATTLEGROUND_BONUS": "5",
+    "AC_RATE_XP_QUEST_DF": "3",
+    "AC_RATE_REWARD_QUEST_MONEY": "3",
+    "AC_RATE_REWARD_BONUS_MONEY": "3",
+    "AC_RATE_REPUTATION_GAIN_AB": "3",
+    "AC_RATE_REPUTATION_GAIN_WSG": "3",
+}
+
+
+def test_fresh_install_writes_the_live_tuned_settings():
+    yaml = pytest.importorskip("yaml")
+    env = yaml.safe_load(_override_heredoc())["services"]["ac-worldserver"]["environment"]
+    assert {key: env.get(key) for key in LIVE_TUNED_DEFAULTS} == LIVE_TUNED_DEFAULTS
+    # AI chat is the one live setting a fresh install keeps off: it needs the
+    # owner's API key file first.
+    assert env["AC_OLLAMA_CHAT_ENABLE"] == "0"
+
+
+def test_live_tuned_settings_are_in_every_sync_point():
+    """Phase 2.5 asserts the exact line; Phase 2.6, both managed_vars lists and
+    Check 8 name the key (test_managed_static_env_var_lists_stay_in_sync keeps
+    those equal)."""
+    phase25 = INSTALL[INSTALL.index("# PHASE 2.5"):INSTALL.index("# PHASE 2.6")]
+    asserted = phase25[phase25.index("for expected in \\\n        \"      AC_PLAYERBOTS_DATABASE_INFO"):]
+    for key, value in LIVE_TUNED_DEFAULTS.items():
+        assert f"'      {key}: \"{value}\"'" in asserted, key
+        assert key in _array(INSTALL, r"local managed_vars"), key
+    expected = _array(VERIFY, r"(?<![A-Z_])OVERRIDE_EXPECTED")
+    assert set(LIVE_TUNED_DEFAULTS) <= expected
+
+
+def _xp_functions() -> str:
+    def body(name: str) -> str:
+        start = INSTALL.index(f"{name}() {{")
+        return INSTALL[start:INSTALL.index("\n}\n", start) + 3]
+
+    keys = INSTALL[INSTALL.index("XP_RATE_EXTRA_KEYS=("):]
+    keys = keys[:keys.index("\n)\n") + 3]
+    names = ("escape_regex_metachars", "validate_xp_rate_choice", "xp_rate_values",
+             "xp_rate_extra_overrides", "insert_xp_rate_overrides_into_compose",
+             "verify_xp_rate_overrides_in_compose")
+    return keys + "\n".join(body(name) for name in names)
+
+
+def _xp_block(tmp_path, rate: str) -> tuple[str, subprocess.CompletedProcess]:
+    override = tmp_path / f"override-{rate}.yml"
+    override.write_text("    environment:\n      # ----- progression rate overrides -----\n")
+    script = (_xp_functions() + f'\nSERVER_XP_RATE={rate}\n'
+              f'insert_xp_rate_overrides_into_compose {override}\n'
+              f'verify_xp_rate_overrides_in_compose {override}\n')
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    return override.read_text(), result
+
+
+
+@pytest.mark.parametrize(("rate", "expected"), [
+    ("x5", LIVE_XP5_EXTRAS),
+    ("x3", {"AC_RATE_XP_PET": "3", "AC_RATE_XP_BATTLEGROUND_KILL_AV": "3", "AC_RATE_XP_QUEST_DF": "3",
+            "AC_RATE_REWARD_QUEST_MONEY": "2", "AC_RATE_REPUTATION_GAIN_WSG": "3"}),
+    ("x7", {"AC_RATE_XP_PET": "7", "AC_RATE_XP_BATTLEGROUND_KILL_AV": "5", "AC_RATE_XP_QUEST_DF": "5",
+            "AC_RATE_REWARD_QUEST_MONEY": "3", "AC_RATE_REPUTATION_GAIN_WSG": "5"}),
+])
+def test_xp_rate_prompt_writes_the_extra_rates_and_x5_matches_the_live_server(tmp_path, rate, expected):
+    yaml = pytest.importorskip("yaml")
+    text, result = _xp_block(tmp_path, rate)
+    assert result.returncode == 0, result.stdout + result.stderr
+    env = yaml.safe_load(text)["environment"]
+    assert {key: env.get(key) for key in expected} == expected
+    assert len(env) == 12 + len(LIVE_XP5_EXTRAS)
+
+
+def test_xp_rate_x1_writes_no_rates_at_all(tmp_path):
+    text, result = _xp_block(tmp_path, "x1")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "AC_" not in text
+
+
+def test_xp_rate_extra_keys_match_in_installer_and_verifier():
+    install_keys = _array(INSTALL, r"XP_RATE_EXTRA_KEYS")
+    assert install_keys == set(LIVE_XP5_EXTRAS)
+    assert _array(VERIFY, r"XP_EXTRA_KEYS") == install_keys

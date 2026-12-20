@@ -79,8 +79,8 @@ def test_maintenance_api_returns_config_and_log(tmp_path, monkeypatch):
 
     assert resp.status_code == 200
     data = resp.json()
-    assert data["config"]["restart_enabled"] is False
-    assert data["config"]["restart_hour_utc"] == 4
+    assert data["config"]["restart_enabled"] is True
+    assert data["config"]["restart_hour_utc"] == 5
     assert data["log"] == []
 
 
@@ -178,20 +178,28 @@ def test_maintenance_page_has_player_announcements_card_beside_bot_control(tmp_p
     bot = body.index("Bot Control")
     presence = body.index("Player Announcements")
     assert grid_start < bot < presence
-    assert "checked" not in body[body.index('id="presence-announce-toggle"') - 200:presence]
+    # On by default (no presence.json yet).
+    toggle = body.index('id="presence-announce-toggle"')
+    assert "checked" in body[toggle:toggle + 200]
 
 
 def test_presence_api_round_trips_toggle(tmp_path, monkeypatch):
     client = _client(tmp_path, monkeypatch)
 
-    assert client.get("/api/presence").json() == {"announce_enabled": False}
-
-    resp = client.post("/api/presence", json={"announce_enabled": True})
-    assert resp.status_code == 200
-    assert resp.json() == {"announce_enabled": True}
     assert client.get("/api/presence").json() == {"announce_enabled": True}
+
+    resp = client.post("/api/presence", json={"announce_enabled": False})
+    assert resp.status_code == 200
+    assert resp.json() == {"announce_enabled": False}
+    assert client.get("/api/presence").json() == {"announce_enabled": False}
     assert (tmp_path / "admin-data" / "presence.json").exists()
 
+    body = client.get("/maintenance").text
+    toggle = body.index('id="presence-announce-toggle"')
+    assert "checked" not in body[toggle:toggle + 200]
+
+    resp = client.post("/api/presence", json={"announce_enabled": True})
+    assert resp.json() == {"announce_enabled": True}
     body = client.get("/maintenance").text
     toggle = body.index('id="presence-announce-toggle"')
     assert "checked" in body[toggle:toggle + 200]

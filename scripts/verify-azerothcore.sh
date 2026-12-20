@@ -416,6 +416,12 @@ done
 # an older template) changes server behavior without any other warning.
 # ============================================================================
 OVERRIDE="${STACK_DIR}/docker-compose.override.yml"
+ADMIN_YML="${STACK_DIR}/docker-compose.admin.yml"
+# True when docker-compose.admin.yml (the admin app's overlay, last in
+# COMPOSE_FILE) sets the AC_* variable $1.
+admin_overlay_sets() {
+    [ -f "$ADMIN_YML" ] && grep -qE "^[[:space:]]+${1}[[:space:]]*:" "$ADMIN_YML"
+}
 # AI bot chat (mod-ollama-chat): its installer lines are expected only on a
 # stack that has the module. One still at four repos (before the upgrade
 # cutover adds it, or rolled back from it) has none, and Check 24 already says
@@ -490,11 +496,25 @@ else
         '      AC_PLAYERBOTS_ENABLED: "1"'
         '      AC_PLAYERBOTS_RANDOM_BOT_AUTOLOGIN: "1"'
         '      AC_PLAYERBOTS_UPDATES_ENABLE_DATABASES: "1"'
-        '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE: "0"'
-        '      AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER: "1"'
+        '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE: "10"'
+        '      AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER: "0"'
         '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IS_FRIEND: "1"'
-        '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD: "0"'
+        '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD: "1"'
         '      AC_PLAYERBOTS_DATABASE_SYNCH_THREADS: "2"'
+        '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_SMART_SCALE_DIFF_LIMITFLOOR: "70"'
+        '      AC_PLAYERBOTS_ITERATIONS_PER_TICK: "20"'
+        '      AC_PLAYERBOTS_REACT_DELAY: "50"'
+        '      AC_PLAYERBOTS_GLOBAL_COOLDOWN: "300"'
+        '      AC_PLAYERBOTS_DISABLE_DEATH_KNIGHT_LOGIN: "1"'
+        '      AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL: "60"'
+        '      AC_PLAYERBOTS_RANDOM_BOT_MIN_LEVEL_CHANCE: "0.05"'
+        '      AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL_CHANCE: "0.05"'
+        '      AC_PLAYERBOTS_RANDOM_BOT_XPRATE: "0.1"'
+        '      AC_PLAYERBOTS_USE_GROUND_MOUNT_AT_MIN_LEVEL: "40"'
+        '      AC_PLAYERBOTS_USE_FAST_GROUND_MOUNT_AT_MIN_LEVEL: "60"'
+        '      AC_PLAYERBOTS_USE_FLY_MOUNT_AT_MIN_LEVEL: "70"'
+        '      AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_OUTDOOR_PVP: "20"'
+        '      AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_TRAVEL_FLIGHT: "0"'
         '      AC_MAP_UPDATE_INTERVAL: "10"'
         '      AC_MIN_WORLD_UPDATE_TIME: "1"'
         '      AC_PRELOAD_ALL_NON_INSTANCED_MAP_GRIDS: "0"'
@@ -513,23 +533,68 @@ else
         '      AC_ALLOW_TWO_SIDE_INTERACTION_ARENA: "0"'
         '      AC_UPDATES_ENABLE_DATABASES: "7"'
         '      AC_ENABLE_PLAYER_SETTINGS: "1"'
+        '      AC_INDIVIDUAL_PROGRESSION_ENFORCE_GROUP_RULES: "1"'
+        '      AC_INDIVIDUAL_PROGRESSION_BOT_ACCOUNTS_MAX_LEVEL: "60"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_POWER_ADJUSTMENT: "0.6"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_HEALING_ADJUSTMENT: "0.5"'
+        '      AC_INDIVIDUAL_PROGRESSION_TBCPOWER_ADJUSTMENT: "0.6"'
+        '      AC_INDIVIDUAL_PROGRESSION_TBCHEALING_ADJUSTMENT: "0.5"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_2: "150"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_3: "200"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_4: "250"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_5: "300"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_6: "400"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_7: "500"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_8: "650"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_9: "750"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_10: "850"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_11: "1000"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_12: "1500"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_13: "2000"'
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_14: "2500"'
         '      AC_MAIL_DELIVERY_DELAY: "10"'
         '      AC_CHAR_DELETE_METHOD: "1"'
-        '      AC_RESPAWN_DYNAMIC_RATE_CREATURE: "10"'
+        '      AC_ALL_FLIGHT_PATHS: "1"'
+        '      AC_MIN_DUAL_SPEC_LEVEL: "30"'
+        '      AC_NO_RESET_TALENTS_COST: "1"'
+        '      AC_BATTLEGROUND_CAST_DESERTER: "0"'
+        '      AC_BATTLEGROUND_GIVE_XPFOR_KILLS: "1"'
+        '      AC_DUNGEON_FINDER_CAST_DESERTER: "0"'
+        '      AC_DUNGEON_FINDER_DUNGEON_SELECTION_COOLDOWN: "45"'
+        '      AC_DUNGEON_FINDER_OPTIONS_MASK: "5"'
+        '      AC_PLAYER_SAVE_STATS_MIN_LEVEL: "1"'
+        '      AC_RESPAWN_DYNAMIC_RATE_CREATURE: "15"'
         '      AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT: "20"'
+        '      AC_RESPAWN_DYNAMIC_MINIMUM_CREATURE: "90"'
     )
     if [ "$ai_chat_installed" -eq 1 ]; then
         OVERRIDE_EXPECTED+=("${AI_CHAT_OVERRIDE_EXPECTED[@]}")
     fi
     missing_override=0
+    superseded_override=0
     for expected in "${OVERRIDE_EXPECTED[@]}"; do
-        if ! grep -qFx "$expected" "$OVERRIDE"; then
-            fail "docker-compose.override.yml missing line: ${expected## }"
-            missing_override=1
+        if grep -qFx "$expected" "$OVERRIDE"; then
+            continue
         fi
+        # docker-compose.admin.yml is the last Compose layer: a key it sets
+        # wins over the override line, so that line is not needed. This is how
+        # a server tuned in the admin app before these settings became
+        # installer defaults (2026-12-20) passes without editing its override.
+        expected_key="${expected#"${expected%%[![:space:]]*}"}"
+        expected_key="${expected_key%%:*}"
+        if [[ "$expected_key" == AC_* ]] && admin_overlay_sets "$expected_key"; then
+            superseded_override=$((superseded_override + 1))
+            continue
+        fi
+        fail "docker-compose.override.yml missing line: ${expected## }"
+        missing_override=1
     done
     if [ "$missing_override" -eq 0 ]; then
-        ok "docker-compose.override.yml has all ${#OVERRIDE_EXPECTED[@]} expected static AC_* lines"
+        if [ "$superseded_override" -gt 0 ]; then
+            ok "docker-compose.override.yml has all ${#OVERRIDE_EXPECTED[@]} expected static AC_* lines (${superseded_override} of them set by docker-compose.admin.yml instead)"
+        else
+            ok "docker-compose.override.yml has all ${#OVERRIDE_EXPECTED[@]} expected static AC_* lines"
+        fi
     fi
 
     # Substituted lines — values come from install-time prompts, so check
@@ -586,6 +651,7 @@ fi
 # absent. A partial state (e.g., a manual sed removed half the block) is the
 # regression worth catching.
 # ============================================================================
+xp_extra_set=()
 if [ -f "$OVERRIDE" ]; then
     XP_KEYS=(
         AC_RATE_XP_QUEST
@@ -620,6 +686,50 @@ if [ -f "$OVERRIDE" ]; then
         ok "No XP/skill-gain rate overrides present (x1 mode)"
     else
         fail "XP rate overrides in partial state: ${xp_present} present, ${xp_absent} absent (install writes all-or-nothing)"
+    fi
+
+    # The XP-rate prompt also writes these 13 (pet, battleground, Dungeon
+    # Finder, quest money, battleground reputation; install-azerothcore.sh
+    # xp_rate_extra_overrides) since 2026-12-20, so a stack installed earlier
+    # has none of them in its override. Same all-or-nothing rule for the
+    # override; docker-compose.admin.yml may set any subset (the owner's
+    # choice), and every key set in either layer is checked by Check 12.
+    XP_EXTRA_KEYS=(
+        AC_RATE_XP_PET
+        AC_RATE_XP_BATTLEGROUND_KILL_AB
+        AC_RATE_XP_BATTLEGROUND_KILL_AV
+        AC_RATE_XP_BATTLEGROUND_KILL_EOTS
+        AC_RATE_XP_BATTLEGROUND_KILL_IC
+        AC_RATE_XP_BATTLEGROUND_KILL_SOTA
+        AC_RATE_XP_BATTLEGROUND_KILL_WSG
+        AC_RATE_XP_BATTLEGROUND_BONUS
+        AC_RATE_XP_QUEST_DF
+        AC_RATE_REWARD_QUEST_MONEY
+        AC_RATE_REWARD_BONUS_MONEY
+        AC_RATE_REPUTATION_GAIN_AB
+        AC_RATE_REPUTATION_GAIN_WSG
+    )
+    xp_extra_in_override=0
+    xp_extra_dup=()
+    xp_extra_set=()
+    for k in "${XP_EXTRA_KEYS[@]}"; do
+        c="$(grep -cE "^[[:space:]]*${k}[[:space:]]*:" "$OVERRIDE" 2>/dev/null || true)"
+        case "$c" in
+            0) admin_overlay_sets "$k" && xp_extra_set+=("$k") ;;
+            1) xp_extra_in_override=$((xp_extra_in_override + 1)); xp_extra_set+=("$k") ;;
+            *) xp_extra_dup+=("${k}:${c}") ;;
+        esac
+    done
+    if [ "${#xp_extra_dup[@]}" -gt 0 ]; then
+        fail "Extra XP rate overrides have duplicate keys in docker-compose.override.yml: ${xp_extra_dup[*]}"
+    elif [ "$xp_extra_in_override" -gt 0 ] && [ "$xp_absent" -eq 12 ]; then
+        fail "Extra XP rate overrides (pet/battleground/Dungeon Finder/money) in docker-compose.override.yml without the 12 base XP rates (install writes them only for non-x1)"
+    elif [ "$xp_extra_in_override" -eq 13 ]; then
+        ok "All 13 extra XP rate overrides present (pet, battleground, Dungeon Finder, money)"
+    elif [ "$xp_extra_in_override" -eq 0 ]; then
+        ok "No extra XP rate overrides in docker-compose.override.yml (x1 mode, or installed before 2026-12-20; ${#xp_extra_set[@]} set by docker-compose.admin.yml)"
+    else
+        fail "Extra XP rate overrides in partial state: ${xp_extra_in_override} of 13 present (install writes all-or-nothing)"
     fi
 fi
 
@@ -706,6 +816,20 @@ managed_vars=(
     AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IS_FRIEND
     AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD
     AC_PLAYERBOTS_DATABASE_SYNCH_THREADS
+    AC_PLAYERBOTS_BOT_ACTIVE_ALONE_SMART_SCALE_DIFF_LIMITFLOOR
+    AC_PLAYERBOTS_ITERATIONS_PER_TICK
+    AC_PLAYERBOTS_REACT_DELAY
+    AC_PLAYERBOTS_GLOBAL_COOLDOWN
+    AC_PLAYERBOTS_DISABLE_DEATH_KNIGHT_LOGIN
+    AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL
+    AC_PLAYERBOTS_RANDOM_BOT_MIN_LEVEL_CHANCE
+    AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL_CHANCE
+    AC_PLAYERBOTS_RANDOM_BOT_XPRATE
+    AC_PLAYERBOTS_USE_GROUND_MOUNT_AT_MIN_LEVEL
+    AC_PLAYERBOTS_USE_FAST_GROUND_MOUNT_AT_MIN_LEVEL
+    AC_PLAYERBOTS_USE_FLY_MOUNT_AT_MIN_LEVEL
+    AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_OUTDOOR_PVP
+    AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_TRAVEL_FLIGHT
     AC_AUCTION_HOUSE_BOT_ENABLE_SELLER
     AC_AUCTION_HOUSE_BOT_BUYER_ENABLED
     AC_MAP_UPDATE_THREADS
@@ -726,10 +850,39 @@ managed_vars=(
     AC_ALLOW_TWO_SIDE_INTERACTION_ARENA
     AC_UPDATES_ENABLE_DATABASES
     AC_ENABLE_PLAYER_SETTINGS
+    AC_INDIVIDUAL_PROGRESSION_ENFORCE_GROUP_RULES
+    AC_INDIVIDUAL_PROGRESSION_BOT_ACCOUNTS_MAX_LEVEL
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_POWER_ADJUSTMENT
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_HEALING_ADJUSTMENT
+    AC_INDIVIDUAL_PROGRESSION_TBCPOWER_ADJUSTMENT
+    AC_INDIVIDUAL_PROGRESSION_TBCHEALING_ADJUSTMENT
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_2
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_3
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_4
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_5
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_6
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_7
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_8
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_9
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_10
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_11
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_12
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_13
+    AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_14
     AC_MAIL_DELIVERY_DELAY
     AC_CHAR_DELETE_METHOD
+    AC_ALL_FLIGHT_PATHS
+    AC_MIN_DUAL_SPEC_LEVEL
+    AC_NO_RESET_TALENTS_COST
+    AC_BATTLEGROUND_CAST_DESERTER
+    AC_BATTLEGROUND_GIVE_XPFOR_KILLS
+    AC_DUNGEON_FINDER_CAST_DESERTER
+    AC_DUNGEON_FINDER_DUNGEON_SELECTION_COOLDOWN
+    AC_DUNGEON_FINDER_OPTIONS_MASK
+    AC_PLAYER_SAVE_STATS_MIN_LEVEL
     AC_RESPAWN_DYNAMIC_RATE_CREATURE
     AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT
+    AC_RESPAWN_DYNAMIC_MINIMUM_CREATURE
 )
 
 # AC_PLAYERBOTS_DATABASE_INFO is intentionally excluded: on some builds it is
@@ -750,6 +903,9 @@ if [ "${xp_present:-0}" -eq 12 ]; then
         AC_SKILL_GAIN_WEAPON
         AC_SKILL_GAIN_DEFENSE
     )
+fi
+if [ "${#xp_extra_set[@]}" -gt 0 ]; then
+    managed_vars+=("${xp_extra_set[@]}")
 fi
 if [ "$ai_chat_installed" -eq 1 ]; then
     managed_vars+=("${AI_CHAT_MANAGED_VARS[@]}")
@@ -1031,7 +1187,6 @@ fi
 # Check 23 — every docker-compose.admin.yml AC_* var maps to a loaded key
 # (catches overlay entries orphaned by an upstream config rename)
 # ============================================================================
-ADMIN_YML="${STACK_DIR}/docker-compose.admin.yml"
 if [ -f "$ADMIN_YML" ] && [ "${#env_to_key[@]}" -gt 0 ]; then
     admin_vars="$(grep -oE '^[[:space:]]+AC_[A-Z0-9_]+:' "$ADMIN_YML" | tr -d ' :' || true)"
     admin_bad=0
