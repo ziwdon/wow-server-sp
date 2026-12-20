@@ -41,9 +41,13 @@ def test_rejections_are_learned_per_model_and_reset_on_config_reload():
         assert f"AnthropicNoteModel({name}, cfg.model)" in added
         assert f"{name}.clear();" in added
     # Both retries are gated on Anthropic and HTTP 400, and on what was sent.
-    assert "cfg.provider == OllamaProvider::Anthropic && r.status == 400" in added
-    assert 'req.wanted && lower.find("adaptive")' in added
-    assert "!req.wanted && AnthropicThinkingOff()" in added
+    assert "if (!r.ok && anthropic && r.status == 400)" in added
+    # Each attempt retries the shape it sent, even when a concurrent request learned the rejection first.
+    assert "const bool sentAdaptive = anthropic && req.wanted &&" in added
+    assert "const bool sentDisabled = anthropic && !req.wanted && AnthropicThinkingOff() &&" in added
+    assert 'if (sentAdaptive && lower.find("adaptive")' in added
+    # The Ollama-only effort-level retry no longer fires on Anthropic errors.
+    assert "cfg.provider == OllamaProvider::Ollama &&" in added
     assert 'lower.find("disabled")' in added
 
 
@@ -51,7 +55,9 @@ def test_disabled_follows_off_or_the_latency_guard_and_other_requests_get_headro
     added = "\n".join(line.decode() for line in _added_lines())
     assert "OllamaThinkPolicy::Off ||\r\n" in added or "OllamaThinkPolicy::Off ||" in added
     assert "OllamaCapability_ThinkDisabledByLatency()" in added
-    assert "if (!sendDisabled)" in added
+    assert "else if (!sendDisabled)\r" in added or "else if (!sendDisabled)" in added
+    assert "budget = kMinThinkingBudget + reasoningReserve;" in added
+    assert "!AnthropicModelIn(g_disableRejectedModels, cfg.model);" in added
     # Older models fall back to a fixed budget once they reject adaptive.
     assert 'request["thinking"] = { { "type", "enabled" }, { "budget_tokens", budget } };' in added
 
@@ -66,6 +72,8 @@ def test_the_smoke_test_sends_the_patched_shapes():
     assert 'request["thinking"] = {"type": "disabled"}' in smoke
     assert 'request["thinking"] = {"type": "adaptive"}' in smoke
     assert 'request["max_tokens"] = 1024 + max(1024, 512)' in smoke
-    assert 'request["max_tokens"] = 1024 + max(1024, 0)' in smoke
+    assert 'request["max_tokens"] = 1024 + 1024 + 0' in smoke
+    auto = smoke[smoke.index('elif think_mode == "auto":'):]
+    assert 'request["temperature"] = 1.0' in auto[:auto.index('else:')]
     assert 'THINK_MODE=off' in smoke
     assert '.replace(key, "[key]")' in smoke

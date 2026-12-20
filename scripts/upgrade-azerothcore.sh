@@ -1003,6 +1003,7 @@ reset_patched_staging_modules() {
         module="$(basename "$dir")"
         [ "$module" = sql ] && continue
         target="$src/modules/$module"
+        [ -L "$target" ] && die "refusing to reset $target: it is a symlink"
         [ -e "$target/.git" ] || continue
         run git -C "$target" checkout -q -- .
         run git -C "$target" clean -fdq

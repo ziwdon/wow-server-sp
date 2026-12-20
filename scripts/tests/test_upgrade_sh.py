@@ -3265,5 +3265,6 @@ def test_reset_of_patched_modules_is_confined_to_the_staging_checkout():
     body = script[script.index("\nreset_patched_staging_modules() {"):]
     body = body[:body.index("\n}\n")]
     assert 'case "$src" in "$UPGRADE_ROOT"/staging/src-*) ;; *) die' in body
+    assert '[ -L "$target" ] && die' in body
     stage = script[script.index("\ncmd_stage() {"):]
     assert stage.index('reset_patched_staging_modules "$src"') < stage.index('run "$SCRIPT_DIR/apply-local-patches.sh" "$src"')

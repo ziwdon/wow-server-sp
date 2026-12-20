@@ -105,7 +105,8 @@ for i in range(count):
         request["max_tokens"] = 1024 + max(1024, 512)
         request["thinking"] = {"type": "adaptive"}
     elif think_mode == "auto":
-        request["max_tokens"] = 1024 + max(1024, 0)
+        request["max_tokens"] = 1024 + 1024 + 0  # no field: budget 1024 + ReasoningTokenReserve (0, not probed)
+        request["temperature"] = 1.0
     else:
         if think_mode == "off":
             request["thinking"] = {"type": "disabled"}
