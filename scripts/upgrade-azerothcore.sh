@@ -990,6 +990,25 @@ sql_patch_listing() {
 
 build_fingerprint() { build_inputs | sha256sum | cut -d' ' -f1; }
 
+# reset_patched_staging_modules SRC — return every module that has local patches
+# to its pinned commit in the staging checkout (tracked edits and untracked
+# files), so apply-local-patches.sh starts clean. Without it a patch refreshed
+# on unchanged pins finds its previous version applied there and neither
+# applies nor reverse-applies. Only the staging checkout is ever reset; the
+# cutover clones an added module from its commits, not its working tree.
+reset_patched_staging_modules() {
+    local src="$1" dir module target
+    case "$src" in "$UPGRADE_ROOT"/staging/src-*) ;; *) die "refusing to reset modules outside the staging checkout: $src" ;; esac
+    for dir in "$SCRIPT_DIR/patches"/*/; do
+        module="$(basename "$dir")"
+        [ "$module" = sql ] && continue
+        target="$src/modules/$module"
+        [ -e "$target/.git" ] || continue
+        run git -C "$target" checkout -q -- .
+        run git -C "$target" clean -fdq
+    done
+}
+
 cmd_stage() {
     local src label rel url branch rev uid gid svc vol live_ver rollback_vol target_vol live_image problem
     load_versions
@@ -1019,6 +1038,7 @@ cmd_stage() {
         fi
     done 3< <(upstream_repo_specs)
     check_live_switch_collisions || die "local files collide with the pinned revisions; nothing was built"
+    reset_patched_staging_modules "$src"
     run "$SCRIPT_DIR/apply-local-patches.sh" "$src"
 
     for spec in "${MODULE_CONFS[@]}"; do

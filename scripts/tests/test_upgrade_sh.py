@@ -3242,3 +3242,28 @@ def test_rehearsal_skips_the_module_checks_when_mod_ollama_chat_is_not_pinned(tm
     body = script[script.index("rehearsal_checks() {"):]
     body = body[:body.index("\n}\n")]
     assert "if has_spec mod-ollama-chat; then\n        rehearsal_ai_chat_checks\n    fi" in body
+
+
+def test_stage_resets_patched_staging_modules_before_applying_patches(tmp_path):
+    # A patch refreshed on unchanged pins finds its previous version applied in
+    # the staging checkout; stage must start that module from its commit.
+    tools, stack, bind, staging = _stage_fixture(tmp_path)
+    module = staging / "modules/mod-playerbots"
+    committed = _git("show", "HEAD:README", cwd=module)
+    (module / "README").write_text("previous patch version\n")
+    (module / "added-by-old-patch.sql").write_text("-- old\n")
+    keep = staging / "modules/mod-ah-bot-plus/conf/mod_ahbot.conf.dist"  # no patches/mod-ah-bot-plus
+    r = _run(tmp_path, tools, stack, bind, "stage", **{f"FAKE_VERSION_{_key(TARGET_VOL)}": "v20.0"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (module / "README").read_text().strip() == committed.strip()
+    assert not (module / "added-by-old-patch.sql").exists()
+    assert keep.exists()
+
+
+def test_reset_of_patched_modules_is_confined_to_the_staging_checkout():
+    script = (SCRIPTS_DIR / "upgrade-azerothcore.sh").read_text()
+    body = script[script.index("\nreset_patched_staging_modules() {"):]
+    body = body[:body.index("\n}\n")]
+    assert 'case "$src" in "$UPGRADE_ROOT"/staging/src-*) ;; *) die' in body
+    stage = script[script.index("\ncmd_stage() {"):]
+    assert stage.index('reset_patched_staging_modules "$src"') < stage.index('run "$SCRIPT_DIR/apply-local-patches.sh" "$src"')
