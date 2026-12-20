@@ -161,6 +161,16 @@ container_status() {
 }
 
 # wait_world_initialized CONTAINER TIMEOUT — only trusts the current boot.
+# server_log_is_current STARTED_AT — the live Server.log was written by the boot
+# that started at STARTED_AT (it is truncated at every world-server start).
+server_log_is_current() {
+    local started_epoch mtime
+    [ -f "$STACK_DIR/logs/Server.log" ] || return 1
+    started_epoch="$(date -d "$1" +%s 2>/dev/null)" || return 1
+    mtime="$(stat -c %Y "$STACK_DIR/logs/Server.log" 2>/dev/null)" || return 1
+    [ "$started_epoch" -gt 0 ] && [ "$mtime" -ge "$started_epoch" ]
+}
+
 wait_world_initialized() {
     local name="$1" timeout="$2" started deadline status
     started="$(docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null)" || return 1
@@ -176,6 +186,13 @@ wait_world_initialized() {
         # Process substitution, not a pipe: with pipefail, grep -q closing the
         # pipe early makes `docker logs` die of SIGPIPE (141) on a long log.
         if grep -q "World Initialized" < <(docker logs --since "$started" "$name" 2>&1); then
+            return 0
+        fi
+        # The Docker log is capped (10 x 100 MB): on a busy realm the boot line
+        # rotates out within a day. The live world server's Server.log is
+        # truncated at every start, so one written since StartedAt is this boot's.
+        if [ "$name" = ac-worldserver ] && server_log_is_current "$started" \
+                && grep -q "World Initialized" < "$STACK_DIR/logs/Server.log"; then
             return 0
         fi
         [ "$(date +%s)" -lt "$deadline" ] || break
@@ -1591,8 +1608,14 @@ cmd_cutover() {
         # ac-database at the next `compose up`: do it here, under control, with
         # the full stop timeout for a clean InnoDB shutdown, and wait until it
         # is healthy (also covers a resume right after a host reboot) before
-        # the SQL below. Idempotent on resume: a second stop/up is harmless.
-        log "Recreating ac-database with the switched override (clean stop, then up until healthy)"
+        # the SQL below. A resumed boot step (e.g. the cutover process was
+        # killed while waiting for World Initialized) can find the switched
+        # realm running, and after a host reboot the boot unit has started
+        # ac-authserver: stop both first, so the database never goes away
+        # under a running server. On a first pass these stops do nothing.
+        log "Recreating ac-database with the switched override (realm stopped, clean database stop, then up until healthy)"
+        run compose stop -t "$STOP_TIMEOUT" ac-worldserver
+        run compose stop ac-authserver
         run compose stop -t "$STOP_TIMEOUT" ac-database
         if ! run compose up -d --wait --no-build ac-database; then
             stop_realm_and_die "ac-database did not come back healthy after its recreate (docker logs ac-database); the stack was not started."
@@ -1949,6 +1972,17 @@ cmd_rollback() {
         log "Images untouched (cutover stopped before snapshot_state)"
     fi
 
+    # The restored override may differ in ac-database's logging block, so the
+    # final up would recreate the database (with a recreate's default 10 s
+    # stop). Recreate it here instead, while the realm is still stopped and
+    # before restore-azerothcore.sh starts the world server: a clean stop with
+    # the full timeout, then up until healthy.
+    log "Recreating ac-database with the restored override (clean stop, then up until healthy)"
+    run compose stop -t "$STOP_TIMEOUT" ac-worldserver
+    run compose stop ac-authserver
+    run compose stop -t "$STOP_TIMEOUT" ac-database
+    run compose up -d --wait --no-build ac-database
+
     if rollback_needs_db_restore; then
         log "Restoring the databases from $(basename "$archive")"
         # Same machine: the archive's realmlist is the right one, and a re-run
@@ -1958,10 +1992,6 @@ cmd_rollback() {
     else
         log "Databases untouched (the live code was never switched)"
     fi
-    # The restored override may differ in ac-database's logging block: the
-    # up below would recreate it. Stop it first with the full timeout (a clean
-    # InnoDB shutdown), never a recreate's default 10 s.
-    run compose stop -t "$STOP_TIMEOUT" ac-database
     mapfile -t scale < <(compose_scale_args)
     run compose up -d --no-build ${scale[@]+"${scale[@]}"}
 

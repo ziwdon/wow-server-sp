@@ -2184,8 +2184,10 @@ def test_d5_cutover_applies_the_pre_db_import_sql_to_ac_database_after_boot_star
     # ac-database recreate (amendment R6), which comes before the SQL.
     db_stop = _index(lines, "docker compose stop -t 120 ac-database |")
     db_up = _index(lines, "docker compose up -d --wait --no-build ac-database |")
-    assert lines[db_stop - 1] == f"sync {state / 'state.env'}"
-    assert db_stop < db_up < apply
+    # The realm stop that guards the database recreate is the first change.
+    ws_stop = _index(lines, "docker compose stop -t 120 ac-worldserver |")
+    assert lines[ws_stop - 1] == f"sync {state / 'state.env'}"
+    assert ws_stop < db_stop < db_up < apply
     header, _, fed = (tmp_path / "calls.sql").read_text().partition("\n")
     assert header.startswith(f"== {LIVE_DB_CLIENT}") and fed == sql.read_text()
     text = (state / "state.env").read_text()
@@ -2378,8 +2380,12 @@ def test_log_cap_boot_step_recreates_the_database_under_control_before_the_pre_d
     db_up = _index(lines, "docker compose up -d --wait --no-build ac-database |")
     sql = _index(lines, LIVE_DB_CLIENT)
     stack_up = next(i for i, line in enumerate(lines) if line.startswith("docker compose up -d --no-build"))
-    assert "BOOT_STARTED=1" in lines[db_stop]
-    assert db_stop < db_up < sql < stack_up, lines
+    ws_stop = _index(lines, "docker compose stop -t 77 ac-worldserver |")
+    auth_stop = _index(lines, "docker compose stop ac-authserver |")
+    assert "BOOT_STARTED=1" in lines[ws_stop]
+    # The realm is stopped before the database goes away (a resumed boot step
+    # can find the switched world server running).
+    assert ws_stop < auth_stop < db_stop < db_up < sql < stack_up, lines
 
 
 def test_log_cap_a_database_that_does_not_come_back_stops_the_boot_before_the_sql(tmp_path):
@@ -2395,7 +2401,7 @@ def test_log_cap_a_database_that_does_not_come_back_stops_the_boot_before_the_sq
     assert "STEP_boot" not in (state / "state.env").read_text()
 
 
-def test_log_cap_rollback_stops_the_database_with_the_timeout_before_its_final_up(tmp_path):
+def test_log_cap_rollback_recreates_the_database_before_the_restore_starts_the_world_server(tmp_path):
     tools, stack, bind, _ = _addendum_fixture(tmp_path)
     _stub_script(tools / "restore-azerothcore.sh", "restore-azerothcore.sh")
     state = _cutover_state(tmp_path, stack, _before("admin"), ADMIN_WAS_RUNNING="true",
@@ -2405,8 +2411,12 @@ def test_log_cap_rollback_stops_the_database_with_the_timeout_before_its_final_u
     lines = _calls(tmp_path).splitlines()
     restore = _index(lines, "restore-azerothcore.sh ")
     db_stop = _index(lines, "docker compose stop -t 77 ac-database |")
-    up = _index(lines, "docker compose up -d --no-build")
-    assert restore < db_stop < up, lines
+    db_up = _index(lines, "docker compose up -d --wait --no-build ac-database |")
+    up = next(i for i, line in enumerate(lines) if line.startswith("docker compose up -d --no-build"))
+    # restore-azerothcore.sh starts the world server: the database must not be
+    # stopped after it, only before.
+    assert db_stop < db_up < restore < up, lines
+    assert not any("stop" in line and "ac-database" in line for line in lines[restore:]), lines
     # The restored override is the pre-upgrade one (its logging-free blocks).
     assert (stack / "docker-compose.override.yml").read_text() == "services: {} # pre-upgrade override\n"
 
@@ -2419,3 +2429,54 @@ def test_log_cap_rehearsal_applies_the_override_migration_to_its_copy_only(tmp_p
     assert copy.count("    logging:\n      driver: json-file\n") == 4
     assert "    stop_grace_period: 120s\n" in copy
     assert (stack / "docker-compose.override.yml").read_text() == LIVE_OVERRIDE
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 review: capped Docker logs and the realm around the database recreate.
+
+def _no_world_init_in_docker_logs(bind: Path) -> None:
+    docker = bind / "docker"
+    docker.write_text(docker.read_text().replace(
+        '"logs --since "*) echo "WORLD: World Initialized In 10 seconds" ;;', '"logs --since "*) : ;;', 1))
+
+
+def test_review_preflight_finds_world_initialized_in_a_current_server_log(tmp_path):
+    # A capped Docker log has rotated the boot line away; Server.log (truncated
+    # at every start, written after StartedAt) still holds it.
+    tools, stack, bind, previous = _fixture(tmp_path)
+    _no_world_init_in_docker_logs(bind)
+    (stack / "logs").mkdir(exist_ok=True)
+    (stack / "logs/Server.log").write_text("WORLD: World Initialized In 10 seconds\n")
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    assert "[OK]   ac-worldserver reached World Initialized this boot" in r.stdout, r.stdout + r.stderr
+
+
+def test_review_preflight_ignores_a_server_log_from_an_earlier_boot(tmp_path):
+    tools, stack, bind, previous = _fixture(tmp_path)
+    _no_world_init_in_docker_logs(bind)
+    (stack / "logs").mkdir(exist_ok=True)
+    log = stack / "logs/Server.log"
+    log.write_text("WORLD: World Initialized In 10 seconds\n")
+    old = 1700000000  # 2023, before the stub's StartedAt
+    os.utime(log, (old, old))
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    assert "[OK]   ac-worldserver reached World Initialized this boot" not in r.stdout
+    assert r.returncode != 0
+
+
+def test_review_resumed_boot_step_stops_a_running_realm_before_the_database(tmp_path):
+    # The cutover process was killed while waiting for World Initialized: the
+    # switched realm is running when the boot step resumes.
+    tools, stack, bind, _ = _addendum_fixture(tmp_path)
+    _stub_verifier(tools)
+    _stub_script(tmp_path / "repo/wow-server-sp-admin/scripts/redeploy-azerothcore-admin.sh", "admin-redeploy")
+    state = _cutover_state(tmp_path, stack, _before("boot"), ADMIN_WAS_RUNNING="true",
+                           IMAGES_SWITCH_STARTED="1", BOOT_STARTED="1")
+    (state / "counts-before.txt").write_text("0 0\n")
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes", STOP_TIMEOUT="77")
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = _calls(tmp_path).splitlines()
+    ws_stop = _index(lines, "docker compose stop -t 77 ac-worldserver |")
+    auth_stop = _index(lines, "docker compose stop ac-authserver |")
+    db_stop = _index(lines, "docker compose stop -t 77 ac-database |")
+    assert ws_stop < auth_stop < db_stop, lines
