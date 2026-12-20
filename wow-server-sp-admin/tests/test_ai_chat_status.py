@@ -557,9 +557,9 @@ def test_an_unusable_key_file_wins_over_every_state_but_not_installed(tmp_path):
         assert on(scanner, key_unusable=True, **kw).state == "key_unusable", kw
     assert on(scanner, key_unusable=True, installed=False).state == "not_installed"
     view = acs.card_view(on(scanner, key_unusable=True))
-    assert view["tone"] == "red"
-    assert view["value"] == "Key file unusable — fix it (one line, no quotes, no spaces)"
-    assert "AC_OLLAMA_CHAT_API_KEY=<key>" in view["hint"]
+    assert (view["badge"], view["line_tone"]) == ("ERROR", "red")
+    assert view["line"] == "Key file unusable — fix it (one line, no quotes, no spaces)"
+    assert "AC_OLLAMA_CHAT_API_KEY=<key>" in view["line_title"]
 
 
 # --- the previous boot's Server.log is not counted after a restart ---
@@ -613,24 +613,66 @@ def _status(state, **kw):
     return acs.AiChatStatus(**base)
 
 
-def test_card_copy_for_each_state():
-    assert acs.card_view(_status("off"))["value"] == "Off"
-    assert acs.card_view(_status("not_running"))["value"] == "World server not running"
-    assert acs.card_view(_status("key_missing"))["value"] == "Key file missing"
-    assert acs.card_view(_status("not_installed"))["value"] == "Not installed"
-    ok = acs.card_view(_status("ok"))
-    assert (ok["value"], ok["tone"]) == ("Working — no failures since the server started", "green")
-    assert ok["hint"] == "Check spend at console.anthropic.com"
-    seen = T0 + timedelta(hours=3, minutes=7)
-    amber = acs.card_view(_status("amber", count=3, last_reason="spend limit or rate limit", last_status=429, last_seen=seen))
-    assert amber["value"] == "3 failures since the server started, last 13:07 UTC (spend limit or rate limit, HTTP 429)"
-    assert amber["tone"] == "amber"
-    red = acs.card_view(_status("red", count=1, last_reason="network error", last_seen=seen, approximate=True))
-    assert red["value"] == "Failing — 1 failure, last 13:07 UTC (network error)"
-    assert red["note"] == "Times approximate since admin restart 10:00 UTC"
-    unknown = acs.card_view(_status("unknown", detail="Server.log not found"))
-    assert (unknown["value"], unknown["sub"], unknown["tone"]) == ("Status unknown", "Server.log not found", "grey")
-    assert acs.card_view(None)["value"] == "Status unknown"
+def _usage(cost=3.4249, requests=12, unpriced=(), updated=T0 + timedelta(hours=3, minutes=7), save_failed=False):
+    from app.services.ai_chat_usage import UsageView
+
+    return UsageView(
+        month="2026-12", cost_usd=cost, requests=requests, unpriced_models=tuple(unpriced),
+        counting_since=T0, updated_at=updated, save_failed=save_failed,
+    )
+
+
+def _card(state, usage=None, **kw):
+    return acs.card_view(_status(state, **kw), _usage() if usage is None else usage)
+
+
+def test_card_badges_and_lines_for_each_state():
+    seen = T0 + timedelta(hours=2, minutes=55)
+    cases = {
+        "ok": (_card("ok"), "ON", "on", "Updated 13:07 UTC", ""),
+        "amber": (_card("amber", count=3, last_reason="spend limit or rate limit", last_status=429, last_seen=seen),
+                  "ON", "on", "3 failures earlier · updated 13:07 UTC", "amber"),
+        "red": (_card("red", count=1, last_reason="network error", last_seen=seen),
+                "ERROR", "bad", "network error · updated 13:07 UTC", "red"),
+        "key_unusable": (_card("key_unusable"), "ERROR", "bad",
+                         "Key file unusable — fix it (one line, no quotes, no spaces)", "red"),
+        "key_missing": (_card("key_missing"), "ERROR", "bad", "Key file missing · updated 13:07 UTC", "red"),
+        "off": (_card("off"), "OFF", "off", "Updated 13:07 UTC", ""),
+        "not_running": (_card("not_running"), "OFF", "off", "World server not running · updated 13:07 UTC", ""),
+        "not_installed": (_card("not_installed"), "OFF", "off", "Not installed", ""),
+        "unknown": (_card("unknown", detail="Server.log not found"), "UNKNOWN", "off", "Server.log not found", ""),
+    }
+    for state, (card, badge, tone, line, line_tone) in cases.items():
+        assert (card["badge"], card["badge_tone"], card["line"], card["line_tone"]) == (badge, tone, line, line_tone), state
+    assert cases["amber"][0]["line_title"] == "Last failure 12:55 UTC: spend limit or rate limit, HTTP 429"
+    assert cases["red"][0]["line_title"] == "Last failure 12:55 UTC: network error"
+    assert cases["key_unusable"][0]["line_title"] == acs.KEY_UNUSABLE_HINT
+    assert cases["ok"][0]["line_title"] is None
+    none = acs.card_view(None, None)
+    assert (none["badge"], none["line"], none["cost"]) == ("UNKNOWN", "Status unknown", "—")
+
+
+def test_card_cost_is_an_estimate():
+    card = _card("ok")
+    assert card["cost"] == "≈ $3.42"
+    title = card["cost_title"]
+    for text in ("Estimate", "since 2026-12-20", "list prices", "console.anthropic.com", "12 requests this month"):
+        assert text in title
+    assert _card("ok", _usage(cost=0.004))["cost"] == "< $0.01"
+    assert _card("ok", _usage(cost=0.0, requests=0))["cost"] == "≈ $0.00"
+    assert "1 request this month" in _card("ok", _usage(requests=1))["cost_title"]
+    unpriced = _card("ok", _usage(unpriced=("claude-future-9",)))
+    assert unpriced["cost"] == "≈ $3.42+"
+    assert "Not priced: claude-future-9." in unpriced["cost_title"]
+
+
+def test_card_without_a_scan_or_a_saved_file():
+    assert _card("ok", _usage(updated=None))["line"] == "Not updated yet"
+    assert _card("not_running", _usage(updated=None))["line"] == "World server not running · not updated yet"
+    assert _card("ok")["note"] is None
+    assert _card("ok", _usage(save_failed=True))["note"] == (
+        "Could not save the usage file — check that the admin data folder is writable."
+    )
 
 
 # --- route ---
@@ -656,15 +698,15 @@ def _planted_log(root: Path) -> None:
 @pytest.mark.parametrize(
     "case,expected",
     [
-        ("not_installed", "Not installed"),
-        ("not_running", "World server not running"),
-        ("off", "Off"),
-        ("key_missing", "Key file missing"),
-        ("key_unusable", "Key file unusable — fix it (one line, no quotes, no spaces)"),
-        ("ok", "Working — no failures since the server started"),
-        ("amber", "2 failures since the server started, last 10:00 UTC (spend limit or rate limit, HTTP 429)"),
-        ("red", "Failing — 2 failures, last 10:00 UTC (network error)"),
-        ("unknown", "Status unknown"),
+        ("not_installed", ("OFF", "Not installed")),
+        ("not_running", ("OFF", "World server not running · not updated yet")),
+        ("off", ("OFF", "Updated 10:00 UTC")),
+        ("key_missing", ("ERROR", "Key file missing · updated 10:00 UTC")),
+        ("key_unusable", ("ERROR", "Key file unusable — fix it (one line, no quotes, no spaces)")),
+        ("ok", ("ON", "Updated 10:00 UTC")),
+        ("amber", ("ON", "2 failures earlier · updated 10:20 UTC")),
+        ("red", ("ERROR", "network error · updated 10:00 UTC")),
+        ("unknown", ("UNKNOWN", "Server.log not found")),
     ],
 )
 def test_card_route_states_never_show_the_key_or_a_provider_message(tmp_path, card_client, caplog, case, expected):
@@ -694,15 +736,14 @@ def test_card_route_states_never_show_the_key_or_a_provider_message(tmp_path, ca
     response = card_client.get("/api/ai-chat/card")
     assert response.status_code == 200
     body = response.text
-    assert expected in body
+    for text in expected:
+        assert text in body
+    assert "≈ $0.00" in body
+    assert "this month · est." in body
     assert SECRET not in body
     assert PROVIDER_MESSAGE not in body
     assert "[Ollama Chat]" not in body
     assert SECRET not in caplog.text
-    if case in ("ok", "amber", "red"):
-        assert "Check spend at console.anthropic.com" in body
-    if case == "amber":
-        assert "Times approximate since admin restart 10:00 UTC" in body
 
 
 def test_card_route_survives_docker_being_unreachable(tmp_path, card_client):
@@ -715,7 +756,7 @@ def test_card_route_survives_docker_being_unreachable(tmp_path, card_client):
     acs._monitor = acs.AiChatMonitor(root, data_dir=root.parent / "data", docker_factory=no_docker, now=Clock())
     response = card_client.get("/api/ai-chat/card")
     assert response.status_code == 200
-    assert "Status unknown" in response.text
+    assert "UNKNOWN" in response.text
     assert "Could not ask Docker" in response.text
 
 

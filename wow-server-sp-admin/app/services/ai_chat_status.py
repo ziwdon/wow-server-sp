@@ -620,14 +620,14 @@ def reset_monitor() -> None:
         _monitor = None
 
 
-# --- card copy (spec 6.5) ---
+# --- card copy (spec 6.5; status badge + cost estimate: 2026-12-20 design) ---
 
-CONSOLE_HINT = "Check spend at console.anthropic.com"
 KEY_UNUSABLE_VALUE = "Key file unusable — fix it (one line, no quotes, no spaces)"
 KEY_UNUSABLE_HINT = (
     "secrets/ollama-chat.env must hold exactly one line AC_OLLAMA_CHAT_API_KEY=<key>; "
     "until then every Start, Restart and Apply fails"
 )
+SAVE_FAILED_NOTE = "Could not save the usage file — check that the admin data folder is writable."
 
 
 def _hhmm(value: datetime) -> str:
@@ -645,35 +645,73 @@ def _reason_text(status: AiChatStatus) -> str:
     return reason
 
 
-def card_view(status: AiChatStatus | None) -> dict:
-    """What the card shows: ``value``, ``tone`` (grey/green/amber/red), ``sub``, ``note``, ``hint``.
+def _with_updated(prefix: str | None, usage: Any) -> str:
+    """``<prefix> · updated HH:MM UTC`` (or ``Updated …`` alone); ``not updated yet`` before a scan."""
+    updated_at = getattr(usage, "updated_at", None)
+    when = f"updated {_hhmm(updated_at)}" if updated_at is not None else "not updated yet"
+    return f"{prefix} · {when}" if prefix else when[0].upper() + when[1:]
 
-    Built from the reason, the count, the HTTP status and times only, never from a log line.
+
+def _cost_text(usage: Any) -> tuple[str, str]:
+    if usage is None:
+        return "—", "Cost estimate unavailable"
+    cost = usage.cost_usd
+    if 0 < cost < 0.005:
+        text = "< $0.01"
+    else:
+        text = f"≈ ${cost:.2f}"
+    if usage.unpriced_models:
+        text += "+"
+    since = usage.counting_since.astimezone(timezone.utc).strftime("%Y-%m-%d") if usage.counting_since else "today"
+    plural = "request" if usage.requests == 1 else "requests"
+    title = (
+        f"Estimate from the token counts the chat module logged since {since}, at list prices (USD). "
+        f"Not Anthropic's bill: console.anthropic.com has the exact figure. "
+        f"{usage.requests} {plural} this month."
+    )
+    if usage.unpriced_models:
+        title += f" Not priced: {', '.join(usage.unpriced_models)}."
+    return text, title
+
+
+def card_view(status: AiChatStatus | None, usage: Any = None) -> dict:
+    """What the card shows: ``badge`` (ON/ERROR/OFF/UNKNOWN), ``badge_tone`` (on/bad/off),
+    ``cost`` + ``cost_title`` (this month's estimate), ``line`` + ``line_tone`` (""/red/amber)
+    + ``line_title``, and ``note``. ``usage`` is an ``ai_chat_usage.UsageView`` or ``None``.
+
+    Built from the reason, the count, the HTTP status, times and token totals only, never from a
+    log line.
     """
-    if status is None:
-        return {"value": "Status unknown", "tone": "grey", "sub": None, "note": None, "hint": None}
-    grey = {
-        "not_installed": "Not installed",
-        "not_running": "World server not running",
-        "off": "Off",
-        "key_missing": "Key file missing",
+    cost, cost_title = _cost_text(usage)
+    view = {
+        "badge": "UNKNOWN", "badge_tone": "off", "cost": cost, "cost_title": cost_title,
+        "line": "Status unknown", "line_tone": "", "line_title": None,
+        "note": SAVE_FAILED_NOTE if getattr(usage, "save_failed", False) else None,
     }
-    if status.state == "key_unusable":
-        return {"value": KEY_UNUSABLE_VALUE, "tone": "red", "sub": None, "note": None, "hint": KEY_UNUSABLE_HINT}
-    if status.state in grey:
-        hint = CONSOLE_HINT if status.state == "key_missing" else None
-        return {"value": grey[status.state], "tone": "grey", "sub": None, "note": None, "hint": hint}
-    if status.state == "ok":
-        return {
-            "value": "Working — no failures since the server started",
-            "tone": "green", "sub": None, "note": None, "hint": CONSOLE_HINT,
-        }
-    if status.state in ("amber", "red") and status.last_seen is not None:
-        last = _hhmm(status.last_seen)
-        if status.state == "red":
-            value = f"Failing — {_failures(status.count)}, last {last} ({_reason_text(status)})"
+    if status is None:
+        return view
+    state = status.state
+    if state == "ok":
+        view.update(badge="ON", badge_tone="on", line=_with_updated(None, usage))
+    elif state in ("amber", "red") and status.last_seen is not None:
+        last = f"Last failure {_hhmm(status.last_seen)}: {_reason_text(status)}"
+        if state == "amber":
+            view.update(badge="ON", badge_tone="on", line_tone="amber", line_title=last,
+                        line=_with_updated(f"{_failures(status.count)} earlier", usage))
         else:
-            value = f"{_failures(status.count)} since the server started, last {last} ({_reason_text(status)})"
-        note = f"Times approximate since admin restart {_hhmm(status.times_since)}" if status.approximate else None
-        return {"value": value, "tone": status.state, "sub": None, "note": note, "hint": CONSOLE_HINT}
-    return {"value": "Status unknown", "tone": "grey", "sub": status.detail, "note": None, "hint": None}
+            view.update(badge="ERROR", badge_tone="bad", line_tone="red", line_title=last,
+                        line=_with_updated(_reason_text(status), usage))
+    elif state == "key_unusable":
+        view.update(badge="ERROR", badge_tone="bad", line=KEY_UNUSABLE_VALUE, line_tone="red",
+                    line_title=KEY_UNUSABLE_HINT)
+    elif state == "key_missing":
+        view.update(badge="ERROR", badge_tone="bad", line_tone="red", line=_with_updated("Key file missing", usage))
+    elif state == "off":
+        view.update(badge="OFF", line=_with_updated(None, usage))
+    elif state == "not_running":
+        view.update(badge="OFF", line=_with_updated("World server not running", usage))
+    elif state == "not_installed":
+        view.update(badge="OFF", line="Not installed")
+    else:
+        view.update(line=status.detail or "Status unknown")
+    return view
