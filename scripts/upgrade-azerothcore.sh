@@ -595,7 +595,7 @@ previous_repo_rev_mismatches() {
 }
 
 preflight_checks() {
-    local mode="$1" label rel url branch rev dir free_gb name humans mismatches
+    local mode="$1" label rel url branch rev dir free_gb name humans mismatches out
     CHECK_FAILS=0
     echo "== Preflight (${mode})"
     for tool in docker git python3 flock sha256sum cmp comm; do
@@ -676,6 +676,14 @@ preflight_checks() {
                 cmp -s "$STACK_DIR/configs/modules/$name.conf" "$STACK_DIR/configs/modules/$name.conf.dist"
         fi
     done
+    # The cutover's switch_config adds the Docker log cap to the live override:
+    # a refusal must surface here, before any downtime, never after switch_code.
+    if out="$("$SCRIPT_DIR/ensure-override-blocks.sh" --stack-dir "$STACK_DIR" --logging --check 2>&1)"; then
+        check_ok "docker-compose.override.yml takes the Docker log cap ($(tail -n 1 <<< "$out" | sed 's/^.*: //'))"
+    else
+        check_fail "docker-compose.override.yml cannot take the Docker log cap (ensure-override-blocks.sh refuses):"
+        sed -n 's/^/           /p' <<< "$out"
+    fi
     while IFS='|' read -r label rel url branch rev <&3; do
         dir="$STACK_DIR/$rel"
         if [ "$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null)" != "$branch" ]; then
@@ -996,12 +1004,16 @@ assert_rehearsal_isolated() {
 }
 
 # rehearsal_env OUT DB_PASSWORD — AC_* environment for the rehearsal
-# worldserver: the live overlays after migration, pointed at the rehearsal DB.
+# worldserver: the live overlays after the cutover's override migration
+# (ensure-override-blocks.sh, migrate-ac-env.sh), pointed at the rehearsal DB.
 rehearsal_env() {
     local out="$1" password="$2" src
     src="$(staging_src)"
     cp "$STACK_DIR/docker-compose.override.yml" "$REH_WORK/override.yml"
     cp "$STACK_DIR/docker-compose.admin.yml" "$REH_WORK/admin.yml" 2>/dev/null || printf 'services: {}\n' > "$REH_WORK/admin.yml"
+    # The same override migration as the cutover's switch_config.
+    "$SCRIPT_DIR/ensure-override-blocks.sh" --override "$REH_WORK/override.yml" \
+        --backup-dir "$REH_WORK/pre-override" --logging >/dev/null
     "$SCRIPT_DIR/migrate-ac-env.sh" --override "$REH_WORK/override.yml" --admin "$REH_WORK/admin.yml" \
         --backup-dir "$REH_WORK/pre-migrate" ${PIN_ARGS[@]+"${PIN_ARGS[@]}"} \
         --validate-against "$src/src/server/apps/worldserver/worldserver.conf.dist" \
@@ -1506,11 +1518,14 @@ cmd_cutover() {
     fi
 
     if ! step_done switch_config; then
-        log "Refreshing config templates and migrating AC_* names"
+        log "Refreshing config templates, adding the Docker log cap and migrating AC_* names"
         for name in "${ETC_CONFS[@]}"; do
             run rm -f "$STACK_DIR/env/dist/etc/$name.conf" "$STACK_DIR/env/dist/etc/$name.conf.dist"
         done
         refresh_module_confs "$STACK_DIR/configs/modules" "$STACK_DIR"
+        # Docker log cap (+ ac-database stop grace period): idempotent, so a
+        # resumed step changes nothing; preflight already ran its --check.
+        run "$SCRIPT_DIR/ensure-override-blocks.sh" --stack-dir "$STACK_DIR" --backup-dir "$STATE_DIR/pre-override" --logging
         run "$SCRIPT_DIR/migrate-ac-env.sh" --stack-dir "$STACK_DIR" --backup-dir "$STATE_DIR/pre-migrate" \
             ${PIN_ARGS[@]+"${PIN_ARGS[@]}"} \
             --validate-against "$STACK_DIR/src/server/apps/worldserver/worldserver.conf.dist" \
@@ -1572,8 +1587,18 @@ cmd_cutover() {
         # From here on the databases change (pre-db-import SQL, then db-import):
         # rollback must restore them.
         mark_started BOOT_STARTED
-        # ac-database kept running since the stop step. Idempotent: a resumed
-        # boot step applies the files again (also after db-import ran).
+        # The override's new logging block (and stop_grace_period) recreates
+        # ac-database at the next `compose up`: do it here, under control, with
+        # the full stop timeout for a clean InnoDB shutdown, and wait until it
+        # is healthy (also covers a resume right after a host reboot) before
+        # the SQL below. Idempotent on resume: a second stop/up is harmless.
+        log "Recreating ac-database with the switched override (clean stop, then up until healthy)"
+        run compose stop -t "$STOP_TIMEOUT" ac-database
+        if ! run compose up -d --wait --no-build ac-database; then
+            stop_realm_and_die "ac-database did not come back healthy after its recreate (docker logs ac-database); the stack was not started."
+        fi
+        # Idempotent: a resumed boot step applies the files again (also after
+        # db-import ran).
         log "Applying the pre-db-import SQL to ac-database"
         # The $ expands in the container's shell (its root password), not here.
         # shellcheck disable=SC2016
@@ -1933,6 +1958,10 @@ cmd_rollback() {
     else
         log "Databases untouched (the live code was never switched)"
     fi
+    # The restored override may differ in ac-database's logging block: the
+    # up below would recreate it. Stop it first with the full timeout (a clean
+    # InnoDB shutdown), never a recreate's default 10 s.
+    run compose stop -t "$STOP_TIMEOUT" ac-database
     mapfile -t scale < <(compose_scale_args)
     run compose up -d --no-build ${scale[@]+"${scale[@]}"}
 

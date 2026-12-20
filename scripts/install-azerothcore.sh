@@ -203,8 +203,18 @@ on_error() {
     exit "$exit_code"
 }
 
+# Phase 2.6's rendered compose config inlines .env values (and any env_file
+# secrets): removed on every exit path, not only on success.
+COMPOSE_EFFECTIVE=""
+remove_compose_effective() {
+    if [ -n "$COMPOSE_EFFECTIVE" ]; then
+        rm -f "$COMPOSE_EFFECTIVE"
+    fi
+}
+
 on_exit() {
     cleanup_keepalive
+    remove_compose_effective
 }
 
 trap on_error ERR
@@ -215,6 +225,7 @@ clean_exit() {
     local code="${1:-0}"
     trap - ERR
     cleanup_keepalive
+    remove_compose_effective
     trap - EXIT
     exit "$code"
 }
@@ -2870,6 +2881,16 @@ services:
   # We only override what we actually want to change.
 
   ac-database:
+    # Docker log cap on every AC service: json-file, 10 x 100 MB (<= 1 GB per
+    # container). Upstream's compose sets none, and the admin's Restart reuses
+    # the container, so its log would otherwise grow until the next recreate.
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
+    # A recreate (logging/override change) must let MySQL shut down cleanly.
+    stop_grace_period: 120s
     volumes:
       - ./data/mysql:/var/lib/mysql
       - ./configs/mysql/custom.cnf:/etc/mysql/conf.d/custom.cnf:ro
@@ -2880,6 +2901,12 @@ services:
     # database + login server, and upstream's `unless-stopped` would let Docker
     # start the world server by itself after a power cut or crash.
     restart: "no"
+    # Docker log cap -- see ac-database.
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
     ports:
       # Direct-LAN play (optional LAN_IP prompt). The Tailscale bind comes from
       # .env DOCKER_WORLD_EXTERNAL_PORT; this adds a second host bind. The
@@ -2990,11 +3017,23 @@ services:
       # ----- progression rate overrides -----
 
   ac-authserver:
+    # Docker log cap -- see ac-database.
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
     ports:
       # Direct-LAN play -- see the ac-worldserver ports note above.
       - "127.0.0.1:3724:3724"
 
   ac-db-import:
+    # Docker log cap -- see ac-database.
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
     volumes:
       # Keep custom SQL mount points available, but do not copy Playerbots SQL here.
       # Playerbots SQL is loaded from modules/mod-playerbots directly; duplicate
@@ -3090,6 +3129,24 @@ EOF
     done
     if ! grep -qE '^      AC_PLAYERBOTS_UPDATES_ENABLE_DATABASES: "1"$' docker-compose.override.yml; then
         echo "ERROR: AC_PLAYERBOTS_UPDATES_ENABLE_DATABASES must be set to 1."
+        exit 1
+    fi
+    # Docker log cap: one block per AC service (ac-database, ac-worldserver,
+    # ac-authserver, ac-db-import) plus ac-database's stop grace period.
+    for expected in \
+        '    logging:' \
+        '      driver: json-file' \
+        '      options:' \
+        '        max-size: "100m"' \
+        '        max-file: "10"'
+    do
+        if [ "$(grep -cFx "$expected" docker-compose.override.yml)" -ne 4 ]; then
+            echo "ERROR: expected 4 Docker log cap lines '$expected' (one per AC service) in docker-compose.override.yml"
+            exit 1
+        fi
+    done
+    if ! grep -qFx '    stop_grace_period: 120s' docker-compose.override.yml; then
+        echo "ERROR: Missing ac-database stop_grace_period: 120s in docker-compose.override.yml"
         exit 1
     fi
 
@@ -3237,12 +3294,23 @@ if should_run_phase "2.6"; then
         fail=1
     fi
 
+    # Docker log cap on each AC service's own block. Compose renders max-size
+    # bare and max-file quoted (either quote style, depending on the version).
+    for svc in ac-database ac-worldserver ac-authserver ac-db-import; do
+        log_cap="$(awk -v svc="$svc" '$0 == "  " svc ":" {s = 1; next} s && /^  [^ ]/ {exit} s && /^    [^ ]/ {l = ($0 ~ /^    logging:/); next} s && l {v = $0; gsub(/["\047]/, "", v); sub(/^[[:space:]]+/, "", v); k = v; sub(/:.*/, "", k); sub(/^[^:]*:[[:space:]]*/, "", v); if (k == "driver") d = v; else if (k == "max-size") ms = v; else if (k == "max-file") mf = v} END {print d " " ms " " mf}' "$COMPOSE_EFFECTIVE")"
+        if [ "$log_cap" != "json-file 100m 10" ]; then
+            echo "INVALID logging for ${svc}: '${log_cap}' (expected json-file, max-size 100m, max-file \"10\")"
+            fail=1
+        fi
+    done
+
     if [ "${fail}" -ne 0 ]; then
         echo "ERROR: Effective compose config is missing expected entries."
-        echo "Inspect $COMPOSE_EFFECTIVE and re-create .env / docker-compose.override.yml before building."
+        echo "Inspect it with: cd $STACK_DIR && docker compose config (not kept on disk: it inlines .env secrets),"
+        echo "then re-create .env / docker-compose.override.yml before building."
         exit 1
     fi
-    rm -f "$COMPOSE_EFFECTIVE"
+    remove_compose_effective
     echo "Effective Compose configuration looks correct."
 
     mark_phase_complete "2.6" "Compose validation passed"

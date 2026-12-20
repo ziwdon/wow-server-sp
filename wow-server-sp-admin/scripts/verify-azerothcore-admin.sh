@@ -39,6 +39,18 @@ else
     fail "azerothcore-admin container health: $health"
 fi
 
+# 2b. Docker log cap (docker-compose.yml logging: json-file, 10 x 100 MB). A
+# container created from an older compose file keeps an unbounded log until it
+# is recreated (redeploy-azerothcore-admin.sh does that).
+if [ "$status" = "running" ]; then
+    log_cfg="$(docker inspect -f '{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}' azerothcore-admin 2>/dev/null || echo unknown)"
+    if [ "$log_cfg" = "json-file 100m 10" ]; then
+        ok "azerothcore-admin logs are capped (json-file, 10 x 100m)"
+    else
+        fail "azerothcore-admin log config is '${log_cfg}', expected 'json-file 100m 10' (recreate it: redeploy-azerothcore-admin.sh)"
+    fi
+fi
+
 # 3. listening on tailscale interface
 TAILSCALE_IP=""
 LAN_IP=""
