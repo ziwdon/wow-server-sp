@@ -66,6 +66,8 @@ CLIENT_DATA_FACTS=(CLIENT_DATA_LIVE CLIENT_DATA_TARGET CLIENT_DATA_ROLLBACK_VOLU
 
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/upstream-versions.sh"
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/ai-chat.sh"
 
 # load_versions — pinned revisions plus the build id and candidate image tag
 # derived from them (see build_id).
@@ -139,6 +141,24 @@ validate_against_args() {
     while IFS= read -r dist; do
         VALIDATE_ARGS+=(--validate-against "$dist")
     done < <(conf_dist_paths "$1")
+}
+
+# override_block_args — sets OVERRIDE_BLOCK_ARGS: what ensure-override-blocks.sh
+# adds to an override (the cutover's live one, the rehearsal's copy, and the
+# preflight --check), the installer's Phase 2.5 blocks a live override may lack.
+# The Docker log cap; with mod-ollama-chat pinned also ac-worldserver's optional
+# key env_file and the installer's AI chat settings (AC_OLLAMA_CHAT_ENABLE=0:
+# the owner turns it on in admin.yml, e.g. with --pin AC_OLLAMA_CHAT_ENABLE=1).
+# Existing values are kept, so a re-run (resume, second upgrade) is a no-op.
+override_block_args() {
+    local setting
+    OVERRIDE_BLOCK_ARGS=(--logging)
+    if has_spec mod-ollama-chat; then
+        OVERRIDE_BLOCK_ARGS+=(--env-file "ac-worldserver=${AI_CHAT_ENV_FILE}")
+        for setting in "${AI_CHAT_OVERRIDE_ENV[@]}"; do
+            OVERRIDE_BLOCK_ARGS+=(--env "$setting")
+        done
+    fi
 }
 
 # added_module_path REL — print $STACK_DIR/REL when REL is exactly
@@ -711,7 +731,7 @@ previous_repo_rev_mismatches() {
 }
 
 preflight_checks() {
-    local mode="$1" label rel url branch rev dir free_gb name humans mismatches out
+    local mode="$1" label rel url branch rev dir free_gb name humans mismatches out problems
     CHECK_FAILS=0
     echo "== Preflight (${mode})"
     for tool in docker git python3 flock sha256sum cmp comm; do
@@ -794,13 +814,31 @@ preflight_checks() {
                 cmp -s "$STACK_DIR/configs/modules/$name.conf" "$STACK_DIR/configs/modules/$name.conf.dist"
         fi
     done
-    # The cutover's switch_config adds the Docker log cap to the live override:
-    # a refusal must surface here, before any downtime, never after switch_code.
-    if out="$("$SCRIPT_DIR/ensure-override-blocks.sh" --stack-dir "$STACK_DIR" --logging --check 2>&1)"; then
-        check_ok "docker-compose.override.yml takes the Docker log cap ($(tail -n 1 <<< "$out" | sed 's/^.*: //'))"
+    # The cutover's switch_config adds the installer-owned blocks (Docker log
+    # cap, AI chat env_file + settings) to the live override: a refusal must
+    # surface here, before any downtime, never after switch_code.
+    override_block_args
+    if out="$("$SCRIPT_DIR/ensure-override-blocks.sh" --stack-dir "$STACK_DIR" "${OVERRIDE_BLOCK_ARGS[@]}" --check 2>&1)"; then
+        check_ok "docker-compose.override.yml takes the installer blocks ($(tail -n 1 <<< "$out" | sed 's/^.*: //'))"
     else
-        check_fail "docker-compose.override.yml cannot take the Docker log cap (ensure-override-blocks.sh refuses):"
+        check_fail "docker-compose.override.yml cannot take the installer blocks (ensure-override-blocks.sh refuses):"
         sed -n 's/^/           /p' <<< "$out"
+    fi
+    if has_spec mod-ollama-chat; then
+        # env_file `required: false` (the optional AI chat key) needs Compose 2.24.
+        check_that "docker compose $(docker compose version --short 2>/dev/null || echo unknown) supports optional env_file (>= 2.24)" \
+            "docker compose $(docker compose version --short 2>/dev/null || echo unknown) is older than 2.24; it rejects the override's optional env_file" \
+            compose_version_at_least 2 24
+        # Turning the chat on needs the owner's key file (test/stat only, never read).
+        if ai_chat_pins_enable ${PINS[@]+"${PINS[@]}"}; then
+            problems="$(ai_chat_key_file_problems "$STACK_DIR")"
+            if [ -z "$problems" ]; then
+                check_ok "AI chat key file $STACK_DIR/$AI_CHAT_KEY_FILE_REL ready (mode 600, owner $(id -un 2>/dev/null || echo "uid $EUID"), dir 700)"
+            else
+                check_fail "--pin turns AI chat on, but its key file is not ready:"
+                sed -n 's/^/           /p' <<< "$problems"
+            fi
+        fi
     fi
     while IFS='|' read -r label rel url branch rev <&3; do
         dir="$STACK_DIR/$rel"
@@ -1155,13 +1193,19 @@ rehearsal_env() {
     cp "$STACK_DIR/docker-compose.override.yml" "$REH_WORK/override.yml"
     cp "$STACK_DIR/docker-compose.admin.yml" "$REH_WORK/admin.yml" 2>/dev/null || printf 'services: {}\n' > "$REH_WORK/admin.yml"
     # The same override migration as the cutover's switch_config.
+    override_block_args
     "$SCRIPT_DIR/ensure-override-blocks.sh" --override "$REH_WORK/override.yml" \
-        --backup-dir "$REH_WORK/pre-override" --logging >/dev/null
+        --backup-dir "$REH_WORK/pre-override" "${OVERRIDE_BLOCK_ARGS[@]}" >/dev/null
     "$SCRIPT_DIR/migrate-ac-env.sh" --override "$REH_WORK/override.yml" --admin "$REH_WORK/admin.yml" \
         --backup-dir "$REH_WORK/pre-migrate" ${PIN_ARGS[@]+"${PIN_ARGS[@]}"} "${VALIDATE_ARGS[@]}" >/dev/null
     # The render holds the live database password: owner-only, and the reader
-    # below deletes it.
-    (umask 077 && cd "$src" && docker compose --env-file "$STACK_DIR/.env" -f docker-compose.yml \
+    # below deletes it. The AI chat key never reaches a rehearsal: its env_file
+    # is pointed at a path that does not exist (a shell value beats .env), and
+    # the reader drops any key variable that still arrives. The rehearsal runs
+    # on an --internal network, so the module cannot reach a provider either.
+    [ ! -e "$REH_WORK/no-ai-chat-key.env" ] || die "$REH_WORK/no-ai-chat-key.env must not exist"
+    (umask 077 && cd "$src" && OLLAMA_CHAT_ENV_FILE="$REH_WORK/no-ai-chat-key.env" \
+        docker compose --env-file "$STACK_DIR/.env" -f docker-compose.yml \
         -f "$REH_WORK/override.yml" -f "$REH_WORK/admin.yml" config --format json > "$REH_WORK/compose.json")
     python3 -I - "$REH_WORK/compose.json" "$src/conf/dist/env.ac" "$password" "$REHEARSAL_BOTS" \
         "$REH_WORK/override.yml" "$REH_WORK/admin.yml" "$REH_WORK/overlay-keys.txt" > "$out" <<'PY'
@@ -1185,6 +1229,10 @@ raw = service.get("environment") or {}
 if isinstance(raw, list):
     raw = dict(item.split("=", 1) for item in raw)
 env.update({k: "" if v is None else str(v) for k, v in raw.items()})
+# Never the AI chat credential, whatever an overlay or env_file held.
+for key in ("AC_OLLAMA_CHAT_API_KEY", "AC_OLLAMA_CHAT_API_KEY_HEADER"):
+    env.pop(key, None)
+    raw.pop(key, None)
 # The overrides this server sets: AC_* names the (migrated) overlays define
 # that reach the worldserver. Compose also folds the image's env.ac
 # (AC_CCACHE, AC_RESTARTER_*: build/restarter settings, no config key) and the
@@ -1683,9 +1731,19 @@ cmd_cutover() {
             run rm -f "$STACK_DIR/env/dist/etc/$name.conf" "$STACK_DIR/env/dist/etc/$name.conf.dist"
         done
         refresh_module_confs "$STACK_DIR/configs/modules" "$STACK_DIR"
-        # Docker log cap (+ ac-database stop grace period): idempotent, so a
-        # resumed step changes nothing; preflight already ran its --check.
-        run "$SCRIPT_DIR/ensure-override-blocks.sh" --stack-dir "$STACK_DIR" --backup-dir "$STATE_DIR/pre-override" --logging
+        # Docker log cap (+ ac-database stop grace period) and, with
+        # mod-ollama-chat, the AI chat key env_file + settings (Enable 0 in the
+        # override; --pin AC_OLLAMA_CHAT_ENABLE=1 turns it on in admin.yml):
+        # idempotent, so a resumed step changes nothing; preflight ran its --check.
+        override_block_args
+        run "$SCRIPT_DIR/ensure-override-blocks.sh" --stack-dir "$STACK_DIR" --backup-dir "$STATE_DIR/pre-override" \
+            "${OVERRIDE_BLOCK_ARGS[@]}"
+        if has_spec mod-ollama-chat; then
+            # The key file's directory, empty (the owner writes the key). A
+            # rollback leaves it: the restored override has no env_file for it.
+            run mkdir -p "$STACK_DIR/$AI_CHAT_SECRETS_DIR_REL"
+            run chmod 700 "$STACK_DIR/$AI_CHAT_SECRETS_DIR_REL"
+        fi
         validate_against_args "$STACK_DIR"
         run "$SCRIPT_DIR/migrate-ac-env.sh" --stack-dir "$STACK_DIR" --backup-dir "$STATE_DIR/pre-migrate" \
             ${PIN_ARGS[@]+"${PIN_ARGS[@]}"} "${VALIDATE_ARGS[@]}"

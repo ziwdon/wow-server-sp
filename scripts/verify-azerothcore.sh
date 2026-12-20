@@ -416,6 +416,47 @@ done
 # an older template) changes server behavior without any other warning.
 # ============================================================================
 OVERRIDE="${STACK_DIR}/docker-compose.override.yml"
+# AI bot chat (mod-ollama-chat): its installer lines are expected only on a
+# stack that has the module. One still at four repos (before the upgrade
+# cutover adds it, or rolled back from it) has none, and Check 24 already says
+# so ("not installed (run the upgrade cutover)").
+ai_chat_installed=0
+[ -d "${STACK_DIR}/modules/mod-ollama-chat" ] && ai_chat_installed=1
+AI_CHAT_OVERRIDE_EXPECTED=(
+    '      AC_OLLAMA_CHAT_ENABLE: "0"'
+    '      AC_OLLAMA_CHAT_PROVIDER: "anthropic"'
+    '      AC_OLLAMA_CHAT_URL: "https://api.anthropic.com/v1/messages"'
+    '      AC_OLLAMA_CHAT_MODEL: "claude-haiku-5-5"'
+    '      AC_OLLAMA_CHAT_TEMPERATURE: "1.0"'
+    '      AC_OLLAMA_CHAT_THINK_MODE: "off"'
+    '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL: "0"'
+    '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD: "0"'
+    '      AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES: "2"'
+    '      AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE: "20"'
+    '      AC_OLLAMA_CHAT_BUFF_ENABLE: "0"'
+    '      AC_PLAYERBOTS_ENABLE_BROADCASTS: "0"'
+    '      AC_PLAYERBOTS_RANDOM_BOT_TALK: "0"'
+    '      AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS: "0"'
+    '    env_file:'
+    "      - path: \"\${OLLAMA_CHAT_ENV_FILE:-./secrets/ollama-chat.env}\""
+    '        required: false'
+)
+AI_CHAT_MANAGED_VARS=(
+    AC_OLLAMA_CHAT_ENABLE
+    AC_OLLAMA_CHAT_PROVIDER
+    AC_OLLAMA_CHAT_URL
+    AC_OLLAMA_CHAT_MODEL
+    AC_OLLAMA_CHAT_TEMPERATURE
+    AC_OLLAMA_CHAT_THINK_MODE
+    AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL
+    AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD
+    AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES
+    AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE
+    AC_OLLAMA_CHAT_BUFF_ENABLE
+    AC_PLAYERBOTS_ENABLE_BROADCASTS
+    AC_PLAYERBOTS_RANDOM_BOT_TALK
+    AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS
+)
 if [ ! -f "$OVERRIDE" ]; then
     fail "docker-compose.override.yml missing at $OVERRIDE"
 else
@@ -451,6 +492,9 @@ else
         '      AC_RESPAWN_DYNAMIC_RATE_CREATURE: "10"'
         '      AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT: "20"'
     )
+    if [ "$ai_chat_installed" -eq 1 ]; then
+        OVERRIDE_EXPECTED+=("${AI_CHAT_OVERRIDE_EXPECTED[@]}")
+    fi
     missing_override=0
     for expected in "${OVERRIDE_EXPECTED[@]}"; do
         if ! grep -qFx "$expected" "$OVERRIDE"; then
@@ -680,6 +724,9 @@ if [ "${xp_present:-0}" -eq 12 ]; then
         AC_SKILL_GAIN_WEAPON
         AC_SKILL_GAIN_DEFENSE
     )
+fi
+if [ "$ai_chat_installed" -eq 1 ]; then
+    managed_vars+=("${AI_CHAT_MANAGED_VARS[@]}")
 fi
 
 # Declared here, not inside the branch below, so Check 23 can rely on them even
@@ -1317,6 +1364,29 @@ else
             ai_status="${ai_last##*|}"
             info "AI chat: on, $(ai_chat_failures "$ai_n") this boot, last: ${ai_reason:-other}${ai_status:+ (HTTP ${ai_status})}"
         fi
+    fi
+    # The key file's permissions (test/stat only, never read). INFO like the
+    # line above. Compose reads it as this user for every stack command (an
+    # unreadable one fails them all, the boot unit's too), so it must be the
+    # owner's, mode 600, in a mode-700 secrets/ dir.
+    ai_key="${STACK_DIR}/secrets/ollama-chat.env"
+    ai_dir_mode="$(stat -c %a "${STACK_DIR}/secrets" 2>/dev/null || echo missing)"
+    ai_me="$(id -un 2>/dev/null || echo "uid ${EUID}")"
+    if [ -f "$ai_key" ]; then
+        ai_key_notes=""
+        ai_key_mode="$(stat -c %a "$ai_key" 2>/dev/null || echo unknown)"
+        ai_key_uid="$(stat -c %u "$ai_key" 2>/dev/null || echo unknown)"
+        [ -r "$ai_key" ] || ai_key_notes+="; not readable by ${ai_me} (every docker compose command of the stack fails)"
+        [ "$ai_key_uid" = "$EUID" ] || ai_key_notes+="; owner uid ${ai_key_uid}, not ${ai_me} (uid ${EUID})"
+        [ "$ai_key_mode" = 600 ] || ai_key_notes+="; mode ${ai_key_mode} (want 600)"
+        [ "$ai_dir_mode" = 700 ] || ai_key_notes+="; secrets/ mode ${ai_dir_mode} (want 700)"
+        if [ -z "$ai_key_notes" ]; then
+            info "AI chat key file: ok (mode 600, owner ${ai_me}, secrets/ 700)"
+        else
+            info "AI chat key file: needs attention: ${ai_key_notes#; }"
+        fi
+    elif [ "$ai_dir_mode" != missing ] && [ "$ai_dir_mode" != 700 ]; then
+        info "AI chat key file: absent; secrets/ mode ${ai_dir_mode} (want 700)"
     fi
 fi
 

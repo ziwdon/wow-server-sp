@@ -156,6 +156,7 @@ def _fixture(tmp_path: Path, ollama: str = "live"):
     _executable(bind / "docker", """#!/bin/bash
 echo "docker $*" >> "$UPGRADE_CALLS"
 case "$*" in
+  "compose version --short") echo "${FAKE_COMPOSE_VERSION:-2.29.1}" ;;
   "inspect -f {{.State.Status}} "*) echo running ;;
   "inspect -f {{.State.StartedAt}} "*) echo 2026-10-27T08:00:00Z ;;
   "logs --since "*) echo "WORLD: World Initialized In 10 seconds" ;;
@@ -348,6 +349,7 @@ case "$*" in
         case " ${FAKE_UNSTOPPABLE:-} " in *" $a "*) ;; *) echo "$a" >> "$stopped" ;; esac ;;
       esac
     done ;;
+  "compose version --short") echo "${FAKE_COMPOSE_VERSION:-2.29.1}" ;;
   "stop "*) echo "$last" >> "$stopped" ;;
   "inspect -f {{.State.Status}} "*)
     case " ${FAKE_RESTARTING:-} " in *" $last "*) echo restarting; exit 0 ;; esac
@@ -397,7 +399,9 @@ case "$*" in
   "volume inspect "*)
     case " ${FAKE_MISSING_VOLUMES:-} " in *" $last "*) exit 1 ;; esac ;;
   "network inspect "*|"container inspect "*) exit 1 ;;
-  "compose --env-file "*" config --format json") cat "$FAKE_COMPOSE_JSON" ;;
+  "compose --env-file "*" config --format json")
+    echo "OLLAMA_CHAT_ENV_FILE=${OLLAMA_CHAT_ENV_FILE:-}" >> "${UPGRADE_CALLS}.render-env"
+    cat "$FAKE_COMPOSE_JSON" ;;
   "wait "*) echo 0 ;;
 esac
 exit 0
@@ -2366,7 +2370,8 @@ def test_log_cap_dry_run_cutover_prints_the_ensure_call_before_migrate_ac_env(tm
     assert out[ensure].startswith("+ ")
     assert f"--stack-dir {stack} --backup-dir " in out[ensure] and "/pre-override --logging" in out[ensure]
     assert ensure < _index(out, "+ " + str(tools / "migrate-ac-env.sh"))
-    assert "[OK]   docker-compose.override.yml takes the Docker log cap (5 change(s) can be applied)" in r.stdout
+    # 5 log-cap changes + the AI chat env_file + its 14 settings.
+    assert "[OK]   docker-compose.override.yml takes the installer blocks (20 change(s) can be applied)" in r.stdout
     assert (stack / "docker-compose.override.yml").read_text() == LIVE_OVERRIDE
 
 
@@ -2394,7 +2399,7 @@ def test_log_cap_preflight_fails_on_an_override_the_cutover_would_refuse(tmp_pat
     (stack / "docker-compose.override.yml").write_text(CONFLICTING_LOGGING)
     r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
     assert r.returncode == 1
-    assert "[FAIL] docker-compose.override.yml cannot take the Docker log cap" in r.stdout
+    assert "[FAIL] docker-compose.override.yml cannot take the installer blocks" in r.stdout
     assert "ac-authserver: logging is already set to" in r.stdout
 
 
@@ -2553,7 +2558,8 @@ def test_stage_fails_when_the_candidate_worldserver_does_not_link_openssl(tmp_pa
 
 def test_stage_skips_the_openssl_check_without_mod_ollama_chat_in_the_specs():
     script = (SCRIPTS_DIR / "upgrade-azerothcore.sh").read_text()
-    check = script[script.index("if has_spec mod-ollama-chat; then"):]
+    stage = script[script.index("\ncmd_stage() {"):]
+    check = stage[stage.index("if has_spec mod-ollama-chat; then"):]
     assert check.index("grep -q libssl") < check.index("\n    fi\n")
 
 
@@ -2891,3 +2897,122 @@ def test_review_resumed_boot_step_waits_for_a_running_db_import_before_the_datab
     r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes", STOP_TIMEOUT="77")
     lines = _calls(tmp_path).splitlines()
     assert _index(lines, "docker wait ac-db-import") < _index(lines, "docker compose stop -t 77 ac-database |"), lines
+
+
+# ---------------------------------------------------------------------------
+# AI bot chat (Task 7): the override blocks, the key file and its protection.
+# Fake key values only; the scripts check the key file with test/stat alone.
+
+FAKE_KEY = "sk-ant-test-SECRET"
+AI_CHAT_ENV_FILE = "${OLLAMA_CHAT_ENV_FILE:-./secrets/ollama-chat.env}"
+AI_CHAT_SETTINGS = {
+    "AC_OLLAMA_CHAT_ENABLE": "0", "AC_OLLAMA_CHAT_PROVIDER": "anthropic",
+    "AC_OLLAMA_CHAT_URL": "https://api.anthropic.com/v1/messages", "AC_OLLAMA_CHAT_MODEL": "claude-haiku-5-5",
+    "AC_OLLAMA_CHAT_TEMPERATURE": "1.0", "AC_OLLAMA_CHAT_THINK_MODE": "off",
+    "AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL": "0", "AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD": "0",
+    "AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES": "2", "AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE": "20",
+    "AC_OLLAMA_CHAT_BUFF_ENABLE": "0", "AC_PLAYERBOTS_ENABLE_BROADCASTS": "0",
+    "AC_PLAYERBOTS_RANDOM_BOT_TALK": "0", "AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS": "0",
+}
+
+
+def _key_file(stack: Path, *, dir_mode=0o700, file_mode=0o600, key=True) -> None:
+    (stack / "secrets").mkdir(exist_ok=True)
+    if key:
+        (stack / "secrets/ollama-chat.env").write_text(f"AC_OLLAMA_CHAT_API_KEY={FAKE_KEY}\n")
+        (stack / "secrets/ollama-chat.env").chmod(file_mode)
+    (stack / "secrets").chmod(dir_mode)
+
+
+@pytest.mark.parametrize("setup, expected", [
+    ({"key": False}, "ollama-chat.env is missing"),
+    ({"file_mode": 0o644}, "ollama-chat.env has mode 644 (want 600"),
+    ({"dir_mode": 0o755}, "secrets has mode 755 (want 700"),
+])
+def test_ai_chat_preflight_refuses_an_enable_pin_without_a_ready_key_file(tmp_path, setup, expected):
+    tools, stack, bind, previous = _fixture(tmp_path)
+    _key_file(stack, **setup)
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous,
+             "--pin", "AC_OLLAMA_CHAT_ENABLE=1")
+    assert r.returncode == 1
+    assert "[FAIL] --pin turns AI chat on, but its key file is not ready:" in r.stdout
+    assert expected in r.stdout
+    assert FAKE_KEY not in r.stdout + r.stderr
+
+
+def test_ai_chat_preflight_accepts_a_ready_key_file_and_ignores_it_without_the_pin(tmp_path):
+    tools, stack, bind, previous = _fixture(tmp_path)
+    _key_file(stack)
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous,
+             "--pin", "AC_OLLAMA_CHAT_ENABLE=1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"[OK]   AI chat key file {stack}/secrets/ollama-chat.env ready (mode 600" in r.stdout
+    # Without the pin the key file is not looked at at all (the module ships off).
+    shutil.rmtree(stack / "secrets")
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "AI chat key file" not in r.stdout
+
+
+def test_ai_chat_preflight_fails_on_a_compose_older_than_2_24(tmp_path):
+    tools, stack, bind, previous = _fixture(tmp_path)
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous,
+             FAKE_COMPOSE_VERSION="v2.23.3")
+    assert r.returncode == 1
+    assert "[FAIL] docker compose v2.23.3 is older than 2.24" in r.stdout
+
+
+def test_ai_chat_switch_config_adds_the_env_file_and_settings_switched_off(tmp_path):
+    yaml = pytest.importorskip("yaml")
+    tools, stack, bind, state = _switch_config_fixture(tmp_path)
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes")
+    assert r.returncode == 1  # the migrate stub stops it right after
+    worldserver = yaml.safe_load((stack / "docker-compose.override.yml").read_text())["services"]["ac-worldserver"]
+    assert worldserver["env_file"] == [{"path": AI_CHAT_ENV_FILE, "required": False}]
+    assert {k: worldserver["environment"][k] for k in AI_CHAT_SETTINGS} == AI_CHAT_SETTINGS
+    assert worldserver["environment"]["AC_PLAYERBOTS_MIN_RANDOM_BOTS"] == "500"  # existing values kept
+    assert "AC_OLLAMA_CHAT_API_KEY" not in worldserver["environment"]
+    # The key's dir, empty, owner-only; the key file is the owner's to write.
+    assert stat.S_IMODE((stack / "secrets").stat().st_mode) == 0o700
+    assert list((stack / "secrets").iterdir()) == []
+    first = (stack / "docker-compose.override.yml").read_bytes()
+    _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes")
+    assert (stack / "docker-compose.override.yml").read_bytes() == first
+
+
+def test_ai_chat_switch_config_keeps_an_existing_key_file_untouched(tmp_path):
+    tools, stack, bind, state = _switch_config_fixture(tmp_path)
+    _key_file(stack, dir_mode=0o755)
+    before = (stack / "secrets/ollama-chat.env").stat()
+    _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes")
+    after = (stack / "secrets/ollama-chat.env").stat()
+    assert (after.st_ino, after.st_mtime_ns, stat.S_IMODE(after.st_mode)) == \
+        (before.st_ino, before.st_mtime_ns, 0o600)
+    assert stat.S_IMODE((stack / "secrets").stat().st_mode) == 0o700
+
+
+def test_ai_chat_rehearsal_never_gets_the_key(tmp_path):
+    tools, stack, bind, archive, env = _rehearse_fixture(tmp_path)
+    _key_file(stack)
+    # As if the render had inlined a key (from an env_file or an overlay).
+    compose = json.loads((tmp_path / "compose.json").read_text())
+    compose["services"]["ac-worldserver"]["environment"].update(
+        {"AC_OLLAMA_CHAT_API_KEY": FAKE_KEY, "AC_OLLAMA_CHAT_ENABLE": "1"})
+    (tmp_path / "compose.json").write_text(json.dumps(compose))
+    r = _run(tmp_path, tools, stack, bind, "rehearse", "--archive", str(archive),
+             "--pin", "AC_OLLAMA_CHAT_ENABLE=1", **env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    work = _rehearsal_dir(tmp_path)
+    # The render's env_file points into the rehearsal dir, at a file that does not exist.
+    assert (tmp_path / "calls.render-env").read_text() == f"OLLAMA_CHAT_ENV_FILE={work}/no-ai-chat-key.env\n"
+    assert not (work / "no-ai-chat-key.env").exists()
+    world_env = (work / "world.env").read_text()
+    assert "AC_OLLAMA_CHAT_API_KEY" not in world_env
+    assert not any(FAKE_KEY in p.read_text(errors="replace") for p in work.rglob("*") if p.is_file())
+    assert FAKE_KEY not in r.stdout + r.stderr + _calls(tmp_path)
+    # Its override copy gets the same blocks as the cutover's (settings off).
+    copy = (work / "override.yml").read_text()
+    assert f'      - path: "{AI_CHAT_ENV_FILE}"\n        required: false\n' in copy
+    assert '      AC_OLLAMA_CHAT_ENABLE: "0"\n' in copy
+    # The rehearsal network is internal: the module cannot reach a provider.
+    assert "docker network create --internal acup-rehearsal-net" in _calls(tmp_path)

@@ -27,6 +27,7 @@ import docker.errors
 
 from app.services.backups import resolve_backup_archive
 from app.services.console import WorldserverConsole
+from app.services.config_policy import AI_CHAT_KEY_FILE, redact
 from app.services.docker_client import WORLDSERVER, inspect_worldserver
 from app.services.env_var import config_key_to_ac_env_var
 from app.state import db_credentials
@@ -950,9 +951,16 @@ def _ac_compose_base_args(ac_container_path: Path) -> tuple[list[str], dict[str,
         "--env-file", str(env_path),
     ]
 
-    # Override env_file path to the absolute container path so the CLI can read
-    # it; the --project-directory host path is not accessible inside the container.
-    extra_env = {"DOCKER_AC_ENV_FILE": str(ac_container_path / "conf/dist/env.ac")}
+    # Override env_file paths to the absolute container paths so the CLI can read
+    # them; the --project-directory host path is not accessible inside the
+    # container. Compose reads env_file on the client side (here) and passes the
+    # values to the daemon, so /ac/... is the right path for both. The AI chat
+    # key (override.yml: `${OLLAMA_CHAT_ENV_FILE:-./secrets/ollama-chat.env}`,
+    # required: false) is read only by Compose; this code never opens it.
+    extra_env = {
+        "DOCKER_AC_ENV_FILE": str(ac_container_path / "conf/dist/env.ac"),
+        "OLLAMA_CHAT_ENV_FILE": str(ac_container_path / AI_CHAT_KEY_FILE),
+    }
 
     return cmd_args, extra_env
 
@@ -1173,8 +1181,11 @@ def verify_env_vars_bound(
         # (a) Presence.
         got = live.get(var)
         if got != str(want):
-            on_progress("verify", f"{var}: expected {want!r}, got {got!r}")
-            failures.append(VerifyFailure(var, key, f"value mismatch: got {got!r}"))
+            shown_want, shown_got = redact(var, str(want)), redact(var, got or "")
+            if got is None:
+                shown_got = None
+            on_progress("verify", f"{var}: expected {shown_want!r}, got {shown_got!r}")
+            failures.append(VerifyFailure(var, key, f"value mismatch: got {shown_got!r}"))
             continue
         # (b) Reverse-mapping — silent-drop trap.
         if var not in loaded_envs:

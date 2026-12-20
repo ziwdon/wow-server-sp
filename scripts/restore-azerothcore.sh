@@ -673,3 +673,12 @@ fi
 recreate_and_verify_worldserver
 
 log "Restore complete."
+# Archives never hold the AI chat key (secrets/ollama-chat.env, written by the
+# owner): on a fresh machine chat replies fail until it is re-created. A note,
+# never a failure; the file is only tested for existence, never read.
+if { grep -qF '"mod-ollama-chat"' "${STAGE}/manifest.json" 2>/dev/null || [ -d "${STACK_DIR}/modules/mod-ollama-chat" ]; } \
+    && [ ! -f "${STACK_DIR}/secrets/ollama-chat.env" ]; then
+    log "NOTE: AI chat key file missing: create secrets/ollama-chat.env (mode 600) before enabling chat"
+    log "      (${STACK_DIR}/secrets/ollama-chat.env, one line AC_OLLAMA_CHAT_API_KEY=<key>, dir mode 700;"
+    log "      backups never contain it). Then recreate the world server (admin Restart, or Apply in Settings)."
+fi

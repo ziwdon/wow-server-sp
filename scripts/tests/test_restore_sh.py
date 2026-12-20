@@ -1043,3 +1043,31 @@ def test_dr_restore_keep_archive_realmlist_neither_reads_nor_rewrites_the_realml
     ]
     calls = logf.read_text()
     assert "SELECT address" not in calls and "UPDATE acore_auth.realmlist" not in calls
+
+
+KEY_NOTE = "AI chat key file missing: create secrets/ollama-chat.env (mode 600) before enabling chat"
+
+
+@pytest.mark.parametrize("key, in_manifest, noted", [
+    (False, True, True),    # fresh-machine DR: the archive never holds the key
+    (True, True, False),
+    (False, False, False),  # a four-repo archive onto a four-repo stack: no module, no note
+])
+def test_dr_restore_notes_a_missing_ai_chat_key_file_without_failing(tmp_path, key, in_manifest, noted):
+    stack = _stack(tmp_path)
+    _mark_git_checkouts(stack)
+    if in_manifest:
+        (stack / "modules" / OC / ".git").mkdir(parents=True)
+    if key:
+        (stack / "secrets").mkdir(mode=0o700)
+        (stack / "secrets" / "ollama-chat.env").write_text("AC_OLLAMA_CHAT_API_KEY=sk-ant-test-SECRET\n")
+    revs = {OC: "5" * 40} if in_manifest else {}
+    archive = _make_archive(tmp_path, manifest=_guard_manifest(**revs))
+    bind = tmp_path / "bin"; bind.mkdir()
+    logf = tmp_path / "docker.log"
+    _stateful_docker_stub(bind)
+    _git_stub(bind)
+    r = _run(stack, archive, bind, logf, extra_env={"DOCKER_STATE_FILE": str(tmp_path / "state")}, guard=True)
+    assert r.returncode == 0, r.stderr
+    assert (KEY_NOTE in r.stdout + r.stderr) is noted
+    assert "sk-ant-test-SECRET" not in r.stdout + r.stderr

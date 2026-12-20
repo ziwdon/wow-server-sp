@@ -12,7 +12,7 @@ import yaml
 
 from app.services.compose_admin import AdminCompose
 from app.services.config_index import KeyEntry, build_key_index
-from app.services.config_policy import read_only_reason
+from app.services.config_policy import is_secret, read_only_reason, redact
 from app.services.resolver import EffectiveValue, resolve_effective
 
 
@@ -137,14 +137,19 @@ def list_keys_resolved() -> list[dict]:
             admin_env=admin_env,
         )
         reason = read_only_reason(key)
+        # A credential (the AI chat key) is shown only as set / not set, from
+        # wherever it resolved (a hand-edited .conf or overlay included).
+        secret = is_secret(key) or is_secret(entry.env_var)
+        value = redact(entry.env_var, ev.value) if secret else ev.value
+        default = redact(entry.env_var, entry.default) if secret else entry.default
         out.append(
             {
                 "key": key,
                 "env_var": entry.env_var,
-                "effective_value": ev.value,
+                "effective_value": value,
                 "source": ev.source,
-                "default": entry.default,
-                "default_value": entry.default,
+                "default": default,
+                "default_value": default,
                 "inferred_type": entry.inferred_type,
                 "comment": entry.comment,
                 "source_file": entry.source_file,

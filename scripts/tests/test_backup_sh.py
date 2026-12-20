@@ -589,3 +589,44 @@ def test_manifest_records_unknown_when_the_mod_ollama_chat_lookup_fails(tmp_path
     r = _run(stack, bind, "--label", "manual")
     assert r.returncode == 0, r.stderr
     assert _manifest(stack)["git_revisions"]["mod-ollama-chat"] == "unknown"
+
+
+FAKE_KEY = "sk-ant-test-SECRET"
+
+
+def _archive_bytes(archive: Path) -> tuple[list[str], bytes]:
+    with tarfile.open(archive) as tf:
+        names = tf.getnames()
+        blob = b"".join(tf.extractfile(m).read() for m in tf.getmembers() if m.isfile())
+    return names, blob
+
+
+def test_the_ai_chat_key_file_is_never_archived(tmp_path):
+    stack = _stack(tmp_path)
+    (stack / "secrets").mkdir(mode=0o700)
+    (stack / "secrets" / "ollama-chat.env").write_text(f"AC_OLLAMA_CHAT_API_KEY={FAKE_KEY}\n")
+    (stack / "secrets" / "ollama-chat.env").chmod(0o600)
+    r = _run(stack, _stubs(tmp_path), "--label", "manual")
+    assert r.returncode == 0, r.stderr
+    names, blob = _archive_bytes(next((stack / "backups").glob("azerothcore-backup-manual-*.tar.gz")))
+    assert not any("secrets" in name or "ollama-chat.env" in name for name in names), names
+    assert FAKE_KEY.encode() not in blob
+    assert (stack / "secrets" / "ollama-chat.env").exists(), "the live key file is left alone"
+
+
+def test_a_key_file_copy_under_a_staged_dir_is_dropped_unread(tmp_path):
+    stack = _stack(tmp_path)
+    (stack / "configs" / "secrets").mkdir()
+    (stack / "configs" / "secrets" / "x.env").write_text(f"AC_OLLAMA_CHAT_API_KEY={FAKE_KEY}\n")
+    (stack / "configs" / "modules" / "ollama-chat.env").write_text(f"AC_OLLAMA_CHAT_API_KEY={FAKE_KEY}\n")
+    r = _run(stack, _stubs(tmp_path), "--label", "manual")
+    assert r.returncode == 0, r.stderr
+    names, blob = _archive_bytes(next((stack / "backups").glob("azerothcore-backup-manual-*.tar.gz")))
+    assert "config/configs/modules/mod_ahbot.conf" in names
+    assert not any("secrets" in name or "ollama-chat.env" in name for name in names), names
+    assert FAKE_KEY.encode() not in blob
+    assert "not archiving config/configs/secrets" in r.stdout
+    assert "not archiving config/configs/modules/ollama-chat.env" in r.stdout
+    assert FAKE_KEY not in r.stdout + r.stderr
+    # Only the staged copies are dropped; the stack's files stay.
+    assert (stack / "configs" / "secrets" / "x.env").exists()

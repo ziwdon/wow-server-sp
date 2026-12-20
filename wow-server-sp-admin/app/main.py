@@ -1033,7 +1033,7 @@ async def api_cloud_create_folder(request: Request) -> HTMLResponse:
 from sse_starlette.sse import EventSourceResponse
 
 from app.services.actions import run_clear_bots, run_force_stop, run_restart, run_reset_bots, run_start, run_stop, verify_env_vars_bound, ActionResult
-from app.services.config_policy import BLOCKED_KEYS
+from app.services.config_policy import BLOCKED_KEYS, SECRET_ENV_VARS
 from app.services.runner import ActionRecord, runner
 
 
@@ -2050,6 +2050,13 @@ async def apply_settings(payload: ApplyPayload):
     #    any concurrent change, but in practice the single-flight lock
     #    prevents that.
     current = state.admin.read_env()
+    secrets = sorted(SECRET_ENV_VARS & set(current))
+    if secrets:
+        raise HTTPException(
+            400,
+            f"docker-compose.admin.yml holds {secrets}: remove it by hand; the AI chat key "
+            "belongs only in the AC stack's secrets/ollama-chat.env",
+        )
     for key, value in payload.pending.items():
         env_var = state.key_index[key].env_var
         if value == "" and env_var in current:

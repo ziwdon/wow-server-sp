@@ -128,6 +128,7 @@ fi
 TMP_ARCHIVE="${BACKUP_DIR}/.${ARCHIVE##*/}.tmp.$$"
 
 # Stage config files (we only READ from STACK_DIR — safe on the admin's ro mount).
+# Named items only: STACK_DIR/secrets/ (the AI chat key) is never staged.
 for item in .env docker-compose.override.yml docker-compose.admin.yml; do
     if [ -f "${STACK_DIR}/${item}" ]; then
         cp -a "${STACK_DIR}/${item}" "${STAGE}/config/${item}"
@@ -238,6 +239,14 @@ cat > "${STAGE}/manifest.json" <<MANIFEST
 }
 MANIFEST
 
+# The AI chat key (secrets/ollama-chat.env) never goes into an archive: the
+# staging above copies named items only and secrets/ is none of them. Should a
+# copy of the key file or a secrets dir ever end up under a staged item (e.g. a
+# hand-made configs/secrets/), it is dropped here, unread.
+while IFS= read -r -d '' secret_path; do
+    log "WARNING: not archiving ${secret_path#"${STAGE}"/} (the AI chat key file stays out of backups)."
+    rm -rf -- "$secret_path"
+done < <(find "${STAGE}/config" \( -name secrets -o -name 'ollama-chat.env' \) -prune -print0)
 tar -czf "${TMP_ARCHIVE}" -C "${STAGE}" manifest.json sql config
 if ! tar -tzf "${TMP_ARCHIVE}" >/dev/null 2>&1 \
     || ! tar -xOzf "${TMP_ARCHIVE}" manifest.json 2>/dev/null | grep -Eq '"format_version"[[:space:]]*:[[:space:]]*2([[:space:]]*[,}])'; then

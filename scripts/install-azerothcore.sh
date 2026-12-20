@@ -26,6 +26,8 @@ STACK_DIR="/opt/stacks/azerothcore"
 SCRIPT_SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "${SCRIPT_SOURCE_DIR}/lib/upstream-versions.sh"
+# shellcheck disable=SC1091
+source "${SCRIPT_SOURCE_DIR}/lib/ai-chat.sh"
 STATE_FILE="${HOME}/.azerothcore-install-state"
 CONFIG_FILE="${HOME}/.azerothcore-install-config"
 INSTALL_LOCK_FILE="${HOME}/.azerothcore-install.lock"
@@ -1019,6 +1021,20 @@ verify_managed_env_vars_bound_in_worldserver() {
         AC_CHAR_DELETE_METHOD
         AC_RESPAWN_DYNAMIC_RATE_CREATURE
         AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT
+        AC_OLLAMA_CHAT_ENABLE
+        AC_OLLAMA_CHAT_PROVIDER
+        AC_OLLAMA_CHAT_URL
+        AC_OLLAMA_CHAT_MODEL
+        AC_OLLAMA_CHAT_TEMPERATURE
+        AC_OLLAMA_CHAT_THINK_MODE
+        AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL
+        AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD
+        AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES
+        AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE
+        AC_OLLAMA_CHAT_BUFF_ENABLE
+        AC_PLAYERBOTS_ENABLE_BROADCASTS
+        AC_PLAYERBOTS_RANDOM_BOT_TALK
+        AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS
     )
 
     # AC_PLAYERBOTS_DATABASE_INFO is excluded: it sets a connection-string
@@ -2502,6 +2518,13 @@ https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
         echo "Install docker-compose-plugin via apt; the legacy docker-compose binary is not supported."
         exit 1
     fi
+    # The override's optional env_file (`required: false`, the AI chat key)
+    # needs Compose 2.24 or newer; an older one rejects the whole project.
+    if ! compose_version_at_least 2 24; then
+        echo "ERROR: Docker Compose $(docker compose version --short 2>/dev/null || echo unknown) is too old; 2.24 or newer is required."
+        echo "Upgrade it: sudo apt-get update && sudo apt-get install --only-upgrade docker-compose-plugin"
+        exit 1
+    fi
 
     # Docker version warn (24.x+ recommended)
     DOCKER_MAJOR="$(docker version --format '{{.Server.Version}}' 2>/dev/null | cut -d. -f1)"
@@ -2874,6 +2897,12 @@ if should_run_phase "2.5"; then
 
     cd "$STACK_DIR"
 
+    # AI bot chat key directory (the override's ac-worldserver env_file). Created
+    # empty: the owner writes secrets/ollama-chat.env (mode 600) by hand, and
+    # nothing here ever creates, reads or copies that file.
+    mkdir -p "$STACK_DIR/secrets"
+    chmod 700 "$STACK_DIR/secrets"
+
     if [ -f docker-compose.override.yml ]; then
         echo "Existing docker-compose.override.yml found; backing it up before regenerating."
         cp -a docker-compose.override.yml "docker-compose.override.yml.bak.${UNIX_TS}"
@@ -2917,6 +2946,14 @@ services:
       options:
         max-size: "100m"
         max-file: "10"
+    # AI bot chat key (mod-ollama-chat): the owner writes
+    # secrets/ollama-chat.env (dir 700, file 600) with one line
+    # AC_OLLAMA_CHAT_API_KEY=<key>. Never in a backup archive. required: false
+    # (Compose >= 2.24) so a missing file never stops the world server. The
+    # admin app sets OLLAMA_CHAT_ENV_FILE to its own path of the same file.
+    env_file:
+      - path: "${OLLAMA_CHAT_ENV_FILE:-./secrets/ollama-chat.env}"
+        required: false
     ports:
       # Direct-LAN play (optional LAN_IP prompt). The Tailscale bind comes from
       # .env DOCKER_WORLD_EXTERNAL_PORT; this adds a second host bind. The
@@ -3024,6 +3061,30 @@ services:
       AC_RESPAWN_DYNAMIC_RATE_CREATURE: "10"
       AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT: "20"
 
+      # ----- mod-ollama-chat (AI bot chat: Claude Haiku via the Anthropic API) -----
+      # Off on a fresh install. To turn it on: write the key file (see env_file
+      # above), then set OllamaChat.Enable = 1 in the admin app's Settings and
+      # Apply. Temperature 1.0 is required by the model (any other value: HTTP
+      # 400); ThinkMode off stops the module asking for a thinking budget.
+      # Replies only in /say, party and when named; spend is capped by
+      # MaxConcurrentQueries/RateLimit here and by the Anthropic Console limit.
+      AC_OLLAMA_CHAT_ENABLE: "0"
+      AC_OLLAMA_CHAT_PROVIDER: "anthropic"
+      AC_OLLAMA_CHAT_URL: "https://api.anthropic.com/v1/messages"
+      AC_OLLAMA_CHAT_MODEL: "claude-haiku-5-5"
+      AC_OLLAMA_CHAT_TEMPERATURE: "1.0"
+      AC_OLLAMA_CHAT_THINK_MODE: "off"
+      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL: "0"
+      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD: "0"
+      AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES: "2"
+      AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE: "20"
+      AC_OLLAMA_CHAT_BUFF_ENABLE: "0"
+      # mod-playerbots' canned chatter (loot/quest broadcasts, say/yell/LFG
+      # lines, dungeon suggestions) is silenced.
+      AC_PLAYERBOTS_ENABLE_BROADCASTS: "0"
+      AC_PLAYERBOTS_RANDOM_BOT_TALK: "0"
+      AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS: "0"
+
       # ----- progression rate overrides -----
 
   ac-authserver:
@@ -3130,7 +3191,21 @@ EOF
         '      AC_MAIL_DELIVERY_DELAY: "10"' \
         '      AC_CHAR_DELETE_METHOD: "1"' \
         '      AC_RESPAWN_DYNAMIC_RATE_CREATURE: "10"' \
-        '      AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT: "20"'
+        '      AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT: "20"' \
+        '      AC_OLLAMA_CHAT_ENABLE: "0"' \
+        '      AC_OLLAMA_CHAT_PROVIDER: "anthropic"' \
+        '      AC_OLLAMA_CHAT_URL: "https://api.anthropic.com/v1/messages"' \
+        '      AC_OLLAMA_CHAT_MODEL: "claude-haiku-5-5"' \
+        '      AC_OLLAMA_CHAT_TEMPERATURE: "1.0"' \
+        '      AC_OLLAMA_CHAT_THINK_MODE: "off"' \
+        '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL: "0"' \
+        '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD: "0"' \
+        '      AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES: "2"' \
+        '      AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE: "20"' \
+        '      AC_OLLAMA_CHAT_BUFF_ENABLE: "0"' \
+        '      AC_PLAYERBOTS_ENABLE_BROADCASTS: "0"' \
+        '      AC_PLAYERBOTS_RANDOM_BOT_TALK: "0"' \
+        '      AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS: "0"'
     do
         if ! grep -qFx "$expected" docker-compose.override.yml; then
             echo "ERROR: Missing expected worldserver performance override: $expected"
@@ -3159,6 +3234,17 @@ EOF
         echo "ERROR: Missing ac-database stop_grace_period: 120s in docker-compose.override.yml"
         exit 1
     fi
+    # AI bot chat key file, optional (required: false needs Compose >= 2.24).
+    for expected in \
+        '    env_file:' \
+        "      - path: \"\${OLLAMA_CHAT_ENV_FILE:-./secrets/ollama-chat.env}\"" \
+        '        required: false'
+    do
+        if ! grep -qFx "$expected" docker-compose.override.yml; then
+            echo "ERROR: Missing ac-worldserver AI chat env_file line in docker-compose.override.yml: $expected"
+            exit 1
+        fi
+    done
 
     echo "docker-compose.override.yml written and verified."
     mark_phase_complete "2.5" "Compose override written"
@@ -3266,7 +3352,21 @@ if should_run_phase "2.6"; then
         AC_MAIL_DELIVERY_DELAY \
         AC_CHAR_DELETE_METHOD \
         AC_RESPAWN_DYNAMIC_RATE_CREATURE \
-        AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT
+        AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT \
+        AC_OLLAMA_CHAT_ENABLE \
+        AC_OLLAMA_CHAT_PROVIDER \
+        AC_OLLAMA_CHAT_URL \
+        AC_OLLAMA_CHAT_MODEL \
+        AC_OLLAMA_CHAT_TEMPERATURE \
+        AC_OLLAMA_CHAT_THINK_MODE \
+        AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL \
+        AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD \
+        AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES \
+        AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE \
+        AC_OLLAMA_CHAT_BUFF_ENABLE \
+        AC_PLAYERBOTS_ENABLE_BROADCASTS \
+        AC_PLAYERBOTS_RANDOM_BOT_TALK \
+        AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS
     do
         if ! grep -qF "${var}" "$COMPOSE_EFFECTIVE"; then
             echo "MISSING env var: ${var}"
@@ -4250,6 +4350,15 @@ echo ""
 echo "Boot:            The world server does not start at boot (only the database"
 echo "                  and login server do). Start it with the admin app's Start"
 echo "                  button, or: cd ${STACK_DIR} && docker compose up -d ac-worldserver"
+echo ""
+echo "AI bot chat:     installed but OFF. To turn it on (Anthropic API, billed):"
+echo "                  1. Create a key in the Anthropic Console and set a monthly spend limit there."
+echo "                  2. Write it to ${STACK_DIR}/secrets/ollama-chat.env as one line"
+echo "                     AC_OLLAMA_CHAT_API_KEY=<your key>, readable only by you:"
+echo "                     (umask 077 && nano ${STACK_DIR}/secrets/ollama-chat.env); chmod 600 it."
+echo "                     It is never put into a backup archive: keep your own copy."
+echo "                  3. In the admin app's Settings set OllamaChat.Enable = 1 and Apply"
+echo "                     (recreates the world server, which then reads the key file)."
 echo ""
 echo "Verify with:     ./verify-azerothcore.sh"
 echo ""

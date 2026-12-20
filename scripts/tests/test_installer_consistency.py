@@ -30,8 +30,10 @@ def _array(text: str, marker: str) -> set[str]:
 
 def test_managed_static_env_var_lists_stay_in_sync():
     install_managed = _array(INSTALL, r"local managed_vars")
-    verify_managed = _array(VERIFY, r"managed_vars")
-    override_expected = _array(VERIFY, r"OVERRIDE_EXPECTED")
+    # The verifier expects the AI chat lines only on a stack that has
+    # mod-ollama-chat (a separate array it appends then).
+    verify_managed = _array(VERIFY, r"(?<![A-Z_])managed_vars") | _array(VERIFY, r"AI_CHAT_MANAGED_VARS")
+    override_expected = _array(VERIFY, r"(?<![A-Z_])OVERRIDE_EXPECTED") | _array(VERIFY, r"AI_CHAT_OVERRIDE_EXPECTED")
     phase26 = set(re.findall(
         r"\bAC_[A-Z0-9_]+\b",
         re.search(r"# Worldserver overrides must be present.*?done", INSTALL, re.S).group(0),

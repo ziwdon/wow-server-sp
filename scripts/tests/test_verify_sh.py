@@ -1,4 +1,5 @@
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -59,6 +60,7 @@ case "$1" in
       *) echo "${FAKE_WS_STATUS:-running}" ;;
     esac ;;
   exec) case "$*" in
+    *"ac-worldserver env") printf '%b' "${FAKE_EXEC_ENV:-}" ;;
     *localAddress*) echo "${FAKE_REALM_LOCAL:-}" ;;
     *data-version*) echo "INSTALLED_VERSION=${FAKE_CLIENT_DATA:-v20.0}" ;;
     *worldserver.conf*) printf '%s\\n' "${FAKE_LOADED_CONF-Playerbots.Enabled = 1}" ;;
@@ -580,7 +582,8 @@ def _ai_stack(tmp_path: Path, *, installed=True, key=True, log_lines=(), conf=No
 
 
 def _ai_lines(result: subprocess.CompletedProcess[str]) -> list[str]:
-    return [line for line in result.stdout.splitlines() if "AI chat" in line]
+    """Check 28's status line(s); the key-file permission line is separate."""
+    return [line for line in result.stdout.splitlines() if "AI chat" in line and "AI chat key file" not in line]
 
 
 @pytest.mark.parametrize(
@@ -629,7 +632,8 @@ def test_ai_chat_unreadable_server_log_is_status_unknown(tmp_path):
 
 
 def test_ai_chat_line_never_fails_and_never_prints_the_key_or_a_provider_message(tmp_path):
-    control = _run(_ai_stack(tmp_path / "control", installed=False), _stubs(tmp_path / "control"))
+    # Same stack shape (module installed, key file present), no failure lines.
+    control = _run(_ai_stack(tmp_path / "control"), _stubs(tmp_path / "control"), FAKE_WS_ENV=AI_ENV_ON)
     stack = _ai_stack(
         tmp_path / "case",
         log_lines=(AI_GEN_401, AI_CRED, f"[Ollama Chat] Delivery exception: {AI_SECRET}"),
@@ -643,3 +647,102 @@ def test_ai_chat_line_never_fails_and_never_prints_the_key_or_a_provider_message
         assert "invalid x-api-key" not in text
         assert "[Ollama Chat]" not in text
     _assert_complete_summary(result)
+
+
+# AI chat installer settings (Check 8 / Check 12), key-file permissions, redaction.
+
+def _installer_override() -> str:
+    install = (VERIFY_SH.parent / "install-azerothcore.sh").read_text()
+    return re.search(r"cat > docker-compose\.override\.yml <<'EOF'\n(.*?)\nEOF\n", install, re.S).group(1) + "\n"
+
+
+AI_CHAT_VARS = (
+    "AC_OLLAMA_CHAT_ENABLE", "AC_OLLAMA_CHAT_PROVIDER", "AC_OLLAMA_CHAT_URL", "AC_OLLAMA_CHAT_MODEL",
+    "AC_OLLAMA_CHAT_TEMPERATURE", "AC_OLLAMA_CHAT_THINK_MODE", "AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL",
+    "AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD", "AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES",
+    "AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE", "AC_OLLAMA_CHAT_BUFF_ENABLE",
+    "AC_PLAYERBOTS_ENABLE_BROADCASTS", "AC_PLAYERBOTS_RANDOM_BOT_TALK", "AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS",
+)
+AI_CHAT_CONF = (
+    "OllamaChat.Enable = 1\nOllamaChat.Provider = ollama\nOllamaChat.Url = x\nOllamaChat.Model = m\n"
+    "OllamaChat.Temperature = 0.8\nOllamaChat.ThinkMode = auto\nOllamaChat.PlayerReplyChance.Channel = 60\n"
+    "OllamaChat.PlayerReplyChance.Guild = 70\nOllamaChat.MaxConcurrentQueries = 0\n"
+    "OllamaChat.RateLimit.GlobalPerMinute = 40\nOllamaChat.Buff.Enable = 1\nOllamaChat.ApiKey =\n"
+    "Playerbots.EnableBroadcasts = 1\nPlayerbots.RandomBotTalk = 1\nPlayerbots.RandomBotSuggestDungeons = 1\n"
+)
+
+
+def _chat_fail_lines(result) -> list[str]:
+    return [line for line in result.stdout.splitlines()
+            if line.startswith("[FAIL]") and any(var in line for var in AI_CHAT_VARS)]
+
+
+def test_chat_settings_are_not_expected_on_a_stack_without_the_module(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    r = _run(stack, bind)
+    assert _chat_fail_lines(r) == []
+    assert "OLLAMA_CHAT_ENV_FILE" not in r.stdout
+
+
+def test_chat_settings_are_required_once_the_module_is_installed(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    (stack / "modules" / "mod-ollama-chat").mkdir(parents=True)
+    r = _run(stack, bind)
+    fails = _chat_fail_lines(r)
+    assert any(line.startswith("[FAIL] docker-compose.override.yml missing line:")
+               and line.endswith(' AC_OLLAMA_CHAT_ENABLE: "0"') for line in fails), fails
+    assert "[FAIL] AC env var missing from ac-worldserver environment: AC_PLAYERBOTS_RANDOM_BOT_TALK" in fails
+    assert any("OLLAMA_CHAT_ENV_FILE" in line for line in r.stdout.splitlines() if line.startswith("[FAIL]"))
+    _assert_complete_summary(r)
+
+
+def test_chat_settings_pass_on_an_installed_stack_and_never_print_the_key(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    (stack / "modules" / "mod-ollama-chat").mkdir(parents=True)
+    stack.joinpath("docker-compose.override.yml").write_text(_installer_override())
+    stack.joinpath("docker-compose.admin.yml").write_text(
+        f"services:\n  ac-worldserver:\n    environment:\n      AC_OLLAMA_CHAT_ENABLE: '1'\n"
+        f"      AC_OLLAMA_CHAT_API_KEY: '{AI_SECRET}'\n")
+    env = "".join(f"{var}=1\\n" for var in AI_CHAT_VARS) + f"AC_OLLAMA_CHAT_API_KEY={AI_SECRET}\\n"
+    r = _run(stack, bind, FAKE_EXEC_ENV=env, FAKE_LOADED_CONF=AI_CHAT_CONF)
+    assert _chat_fail_lines(r) == []
+    assert "[OK] AC env var maps to OllamaChat.Enable: AC_OLLAMA_CHAT_ENABLE" in r.stdout
+    assert "[OK] AC env var maps to Playerbots.RandomBotTalk: AC_PLAYERBOTS_RANDOM_BOT_TALK" in r.stdout
+    assert "OLLAMA_CHAT_ENV_FILE" not in "".join(line for line in r.stdout.splitlines() if "[FAIL]" in line)
+    for text in (r.stdout, r.stderr):
+        assert AI_SECRET not in text
+
+
+def _key_lines(result) -> list[str]:
+    return [line for line in result.stdout.splitlines() if "AI chat key file" in line]
+
+
+def test_key_file_permissions_are_reported_as_info_only(tmp_path):
+    stack = _ai_stack(tmp_path)
+    (stack / "secrets").chmod(0o700)
+    (stack / "secrets" / "ollama-chat.env").chmod(0o600)
+    r = _run(stack, _stubs(tmp_path), FAKE_WS_ENV=AI_ENV_ON)
+    assert len(_key_lines(r)) == 1 and _key_lines(r)[0].startswith("[INFO] AI chat key file: ok (mode 600, owner ")
+    assert AI_SECRET not in r.stdout + r.stderr
+
+
+def test_key_file_with_loose_permissions_needs_attention_but_never_fails(tmp_path):
+    good = _ai_stack(tmp_path / "good")
+    (good / "secrets").chmod(0o700)
+    (good / "secrets" / "ollama-chat.env").chmod(0o600)
+    control = _run(good, _stubs(tmp_path / "good"), FAKE_WS_ENV=AI_ENV_ON)
+    stack = _ai_stack(tmp_path / "loose")
+    (stack / "secrets" / "ollama-chat.env").chmod(0o644)
+    (stack / "secrets").chmod(0o755)
+    r = _run(stack, _stubs(tmp_path / "loose"), FAKE_WS_ENV=AI_ENV_ON)
+    assert _key_lines(r) == ["[INFO] AI chat key file: needs attention: mode 644 (want 600); secrets/ mode 755 (want 700)"]
+    assert r.stdout.count("[FAIL]") == control.stdout.count("[FAIL]")
+    assert AI_SECRET not in r.stdout + r.stderr
+
+
+def test_key_file_absent_reports_only_a_loose_secrets_dir(tmp_path):
+    stack = _ai_stack(tmp_path, key=False)
+    (stack / "secrets").mkdir(mode=0o755)
+    (stack / "secrets").chmod(0o755)
+    r = _run(stack, _stubs(tmp_path), FAKE_WS_ENV=AI_ENV_ON)
+    assert _key_lines(r) == ["[INFO] AI chat key file: absent; secrets/ mode 755 (want 700)"]
