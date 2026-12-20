@@ -997,6 +997,20 @@ verify_managed_env_vars_bound_in_worldserver() {
         AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IS_FRIEND
         AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD
         AC_PLAYERBOTS_DATABASE_SYNCH_THREADS
+        AC_PLAYERBOTS_BOT_ACTIVE_ALONE_SMART_SCALE_DIFF_LIMITFLOOR
+        AC_PLAYERBOTS_ITERATIONS_PER_TICK
+        AC_PLAYERBOTS_REACT_DELAY
+        AC_PLAYERBOTS_GLOBAL_COOLDOWN
+        AC_PLAYERBOTS_DISABLE_DEATH_KNIGHT_LOGIN
+        AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL
+        AC_PLAYERBOTS_RANDOM_BOT_MIN_LEVEL_CHANCE
+        AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL_CHANCE
+        AC_PLAYERBOTS_RANDOM_BOT_XPRATE
+        AC_PLAYERBOTS_USE_GROUND_MOUNT_AT_MIN_LEVEL
+        AC_PLAYERBOTS_USE_FAST_GROUND_MOUNT_AT_MIN_LEVEL
+        AC_PLAYERBOTS_USE_FLY_MOUNT_AT_MIN_LEVEL
+        AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_OUTDOOR_PVP
+        AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_TRAVEL_FLIGHT
         AC_AUCTION_HOUSE_BOT_ENABLE_SELLER
         AC_AUCTION_HOUSE_BOT_BUYER_ENABLED
         AC_MAP_UPDATE_THREADS
@@ -1017,10 +1031,39 @@ verify_managed_env_vars_bound_in_worldserver() {
         AC_ALLOW_TWO_SIDE_INTERACTION_ARENA
         AC_UPDATES_ENABLE_DATABASES
         AC_ENABLE_PLAYER_SETTINGS
+        AC_INDIVIDUAL_PROGRESSION_ENFORCE_GROUP_RULES
+        AC_INDIVIDUAL_PROGRESSION_BOT_ACCOUNTS_MAX_LEVEL
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_POWER_ADJUSTMENT
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_HEALING_ADJUSTMENT
+        AC_INDIVIDUAL_PROGRESSION_TBCPOWER_ADJUSTMENT
+        AC_INDIVIDUAL_PROGRESSION_TBCHEALING_ADJUSTMENT
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_2
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_3
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_4
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_5
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_6
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_7
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_8
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_9
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_10
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_11
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_12
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_13
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_14
         AC_MAIL_DELIVERY_DELAY
         AC_CHAR_DELETE_METHOD
+        AC_ALL_FLIGHT_PATHS
+        AC_MIN_DUAL_SPEC_LEVEL
+        AC_NO_RESET_TALENTS_COST
+        AC_BATTLEGROUND_CAST_DESERTER
+        AC_BATTLEGROUND_GIVE_XPFOR_KILLS
+        AC_DUNGEON_FINDER_CAST_DESERTER
+        AC_DUNGEON_FINDER_DUNGEON_SELECTION_COOLDOWN
+        AC_DUNGEON_FINDER_OPTIONS_MASK
+        AC_PLAYER_SAVE_STATS_MIN_LEVEL
         AC_RESPAWN_DYNAMIC_RATE_CREATURE
         AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT
+        AC_RESPAWN_DYNAMIC_MINIMUM_CREATURE
         AC_OLLAMA_CHAT_ENABLE
         AC_OLLAMA_CHAT_PROVIDER
         AC_OLLAMA_CHAT_URL
@@ -1069,6 +1112,7 @@ verify_managed_env_vars_bound_in_worldserver() {
             AC_SKILL_GAIN_GATHERING
             AC_SKILL_GAIN_WEAPON
             AC_SKILL_GAIN_DEFENSE
+            "${XP_RATE_EXTRA_KEYS[@]}"
         )
     fi
 
@@ -1665,6 +1709,54 @@ xp_rate_values() {
     esac
 }
 
+# The XP-rate prompt also sets the rates the live server tuned on top of the
+# 12 above (2026-12-20): pet XP, battleground kill/bonus XP, Dungeon Finder
+# quest XP, quest/bonus money and battleground reputation. They follow the
+# profile's own fields so x5 gives exactly the live values: pet, battleground
+# kills (all but Alterac Valley) and the battleground bonus follow quest XP;
+# Alterac Valley kills, Dungeon Finder quests and battleground reputation
+# follow kill XP; quest and bonus money follow money. x1 sets none of them.
+XP_RATE_EXTRA_KEYS=(
+    AC_RATE_XP_PET
+    AC_RATE_XP_BATTLEGROUND_KILL_AB
+    AC_RATE_XP_BATTLEGROUND_KILL_AV
+    AC_RATE_XP_BATTLEGROUND_KILL_EOTS
+    AC_RATE_XP_BATTLEGROUND_KILL_IC
+    AC_RATE_XP_BATTLEGROUND_KILL_SOTA
+    AC_RATE_XP_BATTLEGROUND_KILL_WSG
+    AC_RATE_XP_BATTLEGROUND_BONUS
+    AC_RATE_XP_QUEST_DF
+    AC_RATE_REWARD_QUEST_MONEY
+    AC_RATE_REWARD_BONUS_MONEY
+    AC_RATE_REPUTATION_GAIN_AB
+    AC_RATE_REPUTATION_GAIN_WSG
+)
+
+# Emits one KEY|VALUE line per XP_RATE_EXTRA_KEYS entry, in that order.
+xp_rate_extra_overrides() {
+    local quest kill explore money reputation skill_discovery item_normal item_uncommon
+    local skill_crafting skill_gathering skill_weapon skill_defense
+    local values
+
+    values="$(xp_rate_values "$1")" || return 1
+    read -r quest kill explore money reputation skill_discovery item_normal item_uncommon \
+        skill_crafting skill_gathering skill_weapon skill_defense <<<"$values"
+    printf '%s\n' \
+        "AC_RATE_XP_PET|${quest}" \
+        "AC_RATE_XP_BATTLEGROUND_KILL_AB|${quest}" \
+        "AC_RATE_XP_BATTLEGROUND_KILL_AV|${kill}" \
+        "AC_RATE_XP_BATTLEGROUND_KILL_EOTS|${quest}" \
+        "AC_RATE_XP_BATTLEGROUND_KILL_IC|${quest}" \
+        "AC_RATE_XP_BATTLEGROUND_KILL_SOTA|${quest}" \
+        "AC_RATE_XP_BATTLEGROUND_KILL_WSG|${quest}" \
+        "AC_RATE_XP_BATTLEGROUND_BONUS|${quest}" \
+        "AC_RATE_XP_QUEST_DF|${kill}" \
+        "AC_RATE_REWARD_QUEST_MONEY|${money}" \
+        "AC_RATE_REWARD_BONUS_MONEY|${money}" \
+        "AC_RATE_REPUTATION_GAIN_AB|${kill}" \
+        "AC_RATE_REPUTATION_GAIN_WSG|${kill}"
+}
+
 insert_xp_rate_overrides_into_compose() {
     local file="$1"
     local rate="${SERVER_XP_RATE:-x5}"
@@ -1697,6 +1789,10 @@ EOF
       AC_SKILL_GAIN_WEAPON: "${skill_weapon}"
       AC_SKILL_GAIN_DEFENSE: "${skill_defense}"
 EOF
+        local extra_key extra_value
+        while IFS='|' read -r extra_key extra_value; do
+            printf '      %s: "%s"\n' "$extra_key" "$extra_value" >> "$tmp"
+        done < <(xp_rate_extra_overrides "$rate")
     fi
 
     if ! grep -qFx '      # ----- progression rate overrides -----' "$file"; then
@@ -1732,7 +1828,8 @@ verify_xp_rate_overrides_in_compose() {
             AC_SKILL_GAIN_CRAFTING \
             AC_SKILL_GAIN_GATHERING \
             AC_SKILL_GAIN_WEAPON \
-            AC_SKILL_GAIN_DEFENSE
+            AC_SKILL_GAIN_DEFENSE \
+            "${XP_RATE_EXTRA_KEYS[@]}"
         do
             count="$(grep -Ec "^[[:space:]]*${key}[[:space:]]*:" "$file" || true)"
             if [ "$count" != "0" ]; then
@@ -1745,6 +1842,10 @@ verify_xp_rate_overrides_in_compose() {
 
     read -r quest kill explore money reputation skill_discovery item_normal item_uncommon \
         skill_crafting skill_gathering skill_weapon skill_defense < <(xp_rate_values "$rate")
+    local extra_lines=() extra_key extra_value
+    while IFS='|' read -r extra_key extra_value; do
+        extra_lines+=("      ${extra_key}: \"${extra_value}\"")
+    done < <(xp_rate_extra_overrides "$rate")
 
     for expected in \
         "      AC_RATE_XP_QUEST: \"${quest}\"" \
@@ -1758,7 +1859,8 @@ verify_xp_rate_overrides_in_compose() {
         "      AC_SKILL_GAIN_CRAFTING: \"${skill_crafting}\"" \
         "      AC_SKILL_GAIN_GATHERING: \"${skill_gathering}\"" \
         "      AC_SKILL_GAIN_WEAPON: \"${skill_weapon}\"" \
-        "      AC_SKILL_GAIN_DEFENSE: \"${skill_defense}\""
+        "      AC_SKILL_GAIN_DEFENSE: \"${skill_defense}\"" \
+        "${extra_lines[@]}"
     do
         key="${expected%%:*}"
         key="${key##* }"
@@ -1824,6 +1926,7 @@ AC_SKILL_GAIN_CRAFTING|${skill_crafting}
 AC_SKILL_GAIN_GATHERING|${skill_gathering}
 AC_SKILL_GAIN_WEAPON|${skill_weapon}
 AC_SKILL_GAIN_DEFENSE|${skill_defense}
+$(xp_rate_extra_overrides "$rate")
 EOF
 
     return "$fail"
@@ -2998,15 +3101,44 @@ services:
       AC_PLAYERBOTS_MIN_RANDOM_BOTS: "200"
       AC_PLAYERBOTS_MAX_RANDOM_BOTS: "200"
 
-      # Playerbot activation profile (formerly written into playerbots.conf):
-      # BotActiveAlone = 0 turns off background AI when no real player is nearby;
-      # ForceWhenIsFriend = 1 activates a bot when a real player is on its friend list;
-      # DisabledWithoutRealPlayer = 1 keeps the realm cheap when nobody is online.
-      AC_PLAYERBOTS_BOT_ACTIVE_ALONE: "0"
-      AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER: "1"
+      # Playerbot activation profile (the owner-tuned live values, 2026-12-20):
+      # BotActiveAlone = 10 keeps 10% of the bots away from real players active,
+      # so the world feels alive; ForceWhenIsFriend / ForceWhenInGuild = 1
+      # activate a bot when a real player has it on the friend list or shares
+      # its guild; DisabledWithoutRealPlayer = 0 keeps the random bots logged in
+      # (online = 1) while no real player is online. Set BotActiveAlone = 0 and
+      # DisabledWithoutRealPlayer = 1 in the admin app's Settings to keep the
+      # realm idle when nobody plays.
+      AC_PLAYERBOTS_BOT_ACTIVE_ALONE: "10"
+      AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER: "0"
       AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IS_FRIEND: "1"
-      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD: "0"
+      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD: "1"
       AC_PLAYERBOTS_DATABASE_SYNCH_THREADS: "2"
+
+      # Bot behaviour tuning (owner-tuned live values, 2026-12-20; upstream
+      # default in brackets). SmartScale floor 70 [50] keeps bots active under
+      # load; IterationsPerTick 20 [10], ReactDelay 50 [100] and GlobalCooldown
+      # 300 [500] make bots react faster; no random Death Knight bots log in;
+      # random bots stop at level 60 [80] (the Classic cap of
+      # mod-individual-progression) and level slowly (XPRate 0.1 [1.0]), with
+      # fewer bots parked at the min/max level (0.05 [0.1]); bots mount at
+      # 40/60/70 [20/40/60]; RPG bots favour outdoor PvP (20 [10]) and never
+      # take flight paths (TravelFlight 0 [15]: bots can stall on taxi flights,
+      # mod-playerbots #2863; gamemaster ref-troubleshooting.md).
+      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_SMART_SCALE_DIFF_LIMITFLOOR: "70"
+      AC_PLAYERBOTS_ITERATIONS_PER_TICK: "20"
+      AC_PLAYERBOTS_REACT_DELAY: "50"
+      AC_PLAYERBOTS_GLOBAL_COOLDOWN: "300"
+      AC_PLAYERBOTS_DISABLE_DEATH_KNIGHT_LOGIN: "1"
+      AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL: "60"
+      AC_PLAYERBOTS_RANDOM_BOT_MIN_LEVEL_CHANCE: "0.05"
+      AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL_CHANCE: "0.05"
+      AC_PLAYERBOTS_RANDOM_BOT_XPRATE: "0.1"
+      AC_PLAYERBOTS_USE_GROUND_MOUNT_AT_MIN_LEVEL: "40"
+      AC_PLAYERBOTS_USE_FAST_GROUND_MOUNT_AT_MIN_LEVEL: "60"
+      AC_PLAYERBOTS_USE_FLY_MOUNT_AT_MIN_LEVEL: "70"
+      AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_OUTDOOR_PVP: "20"
+      AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_TRAVEL_FLIGHT: "0"
 
       # Conservative worldserver/playerbots performance settings for 6 physical cores / 12 threads.
       AC_MAP_UPDATE_THREADS: "4"
@@ -3051,6 +3183,32 @@ services:
       AC_UPDATES_ENABLE_DATABASES: "7"
       # Required: stores per-player progression data.
       AC_ENABLE_PLAYER_SETTINGS: "1"
+      # Owner-tuned live values (2026-12-20; module default in brackets):
+      # players group only with others in the same progression phase (1 [0]);
+      # bot accounts stop at level 60 [80], like the random bots above;
+      # attack power 0.6 and healing 0.5 [1 = no adjustment] in Classic and
+      # TBC content (the module suggests 0.5-0.6 for an era-like feel);
+      # Classic PvP ranks need far fewer honorable kills (Rank 2 at
+      # 150 [200] ... Rank 14 at 2500 [24000]) for a small realm.
+      AC_INDIVIDUAL_PROGRESSION_ENFORCE_GROUP_RULES: "1"
+      AC_INDIVIDUAL_PROGRESSION_BOT_ACCOUNTS_MAX_LEVEL: "60"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_POWER_ADJUSTMENT: "0.6"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_HEALING_ADJUSTMENT: "0.5"
+      AC_INDIVIDUAL_PROGRESSION_TBCPOWER_ADJUSTMENT: "0.6"
+      AC_INDIVIDUAL_PROGRESSION_TBCHEALING_ADJUSTMENT: "0.5"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_2: "150"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_3: "200"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_4: "250"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_5: "300"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_6: "400"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_7: "500"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_8: "650"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_9: "750"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_10: "850"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_11: "1000"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_12: "1500"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_13: "2000"
+      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_14: "2500"
 
       # Mail between characters arrives in 10s instead of the 1h default,
       # so AH purchases and player-to-player items are usable almost immediately.
@@ -3062,6 +3220,25 @@ services:
       # and lets a GM restore a character without a backup.
       AC_CHAR_DELETE_METHOD: "1"
 
+      # Quality-of-life gameplay (owner-tuned live values, 2026-12-20; upstream
+      # default in brackets): every flight path known (1 [0]); dual spec from
+      # level 30 [40]; free talent resets (1 [0]); no Deserter debuff for
+      # leaving a battleground or a Dungeon Finder group (0 [1]); battleground
+      # kills give XP (1 [0]); the Dungeon Finder does not hand out the same
+      # random dungeon again for 45 minutes [0] and its options mask is 5 [7]
+      # (dungeon finder + seasonal bosses, no raid browser); character stats
+      # are saved at logout from level 1 [0 = never], which the admin
+      # Armory's Stats tab reads.
+      AC_ALL_FLIGHT_PATHS: "1"
+      AC_MIN_DUAL_SPEC_LEVEL: "30"
+      AC_NO_RESET_TALENTS_COST: "1"
+      AC_BATTLEGROUND_CAST_DESERTER: "0"
+      AC_BATTLEGROUND_GIVE_XPFOR_KILLS: "1"
+      AC_DUNGEON_FINDER_CAST_DESERTER: "0"
+      AC_DUNGEON_FINDER_DUNGEON_SELECTION_COOLDOWN: "45"
+      AC_DUNGEON_FINDER_OPTIONS_MASK: "5"
+      AC_PLAYER_SAVE_STATS_MIN_LEVEL: "1"
+
       # Dynamic respawn-rate threshold for creatures / gameobjects.
       # Per worldserver.conf.dist: respawn time is unchanged up to N players
       # in the zone; above N, respawn time shortens proportionally
@@ -3069,10 +3246,12 @@ services:
       # With hundreds of playerbots, leaving the upstream default-on behavior
       # would shorten respawns to near-zero in busy zones; setting higher
       # thresholds preserves normal pacing until a zone is genuinely crowded.
-      # Creatures kick in at 10+ players, gameobjects (gathering nodes) at
-      # 20+ so gathering doesn't trivialize before combat does.
-      AC_RESPAWN_DYNAMIC_RATE_CREATURE: "10"
+      # Creatures kick in at 15+ players, gameobjects (gathering nodes) at
+      # 20+ so gathering doesn't trivialize before combat does, and a scaled
+      # creature respawn never drops below 90 seconds [10].
+      AC_RESPAWN_DYNAMIC_RATE_CREATURE: "15"
       AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT: "20"
+      AC_RESPAWN_DYNAMIC_MINIMUM_CREATURE: "90"
 
       # ----- mod-ollama-chat (AI bot chat: Claude Haiku via the Anthropic API) -----
       # Off on a fresh install. To turn it on: write the key file (see env_file
@@ -3198,11 +3377,25 @@ EOF
         '      AC_PLAYERBOTS_ENABLED: "1"' \
         '      AC_PLAYERBOTS_RANDOM_BOT_AUTOLOGIN: "1"' \
         '      AC_PLAYERBOTS_UPDATES_ENABLE_DATABASES: "1"' \
-        '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE: "0"' \
-        '      AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER: "1"' \
+        '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE: "10"' \
+        '      AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER: "0"' \
         '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IS_FRIEND: "1"' \
-        '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD: "0"' \
+        '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD: "1"' \
         '      AC_PLAYERBOTS_DATABASE_SYNCH_THREADS: "2"' \
+        '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_SMART_SCALE_DIFF_LIMITFLOOR: "70"' \
+        '      AC_PLAYERBOTS_ITERATIONS_PER_TICK: "20"' \
+        '      AC_PLAYERBOTS_REACT_DELAY: "50"' \
+        '      AC_PLAYERBOTS_GLOBAL_COOLDOWN: "300"' \
+        '      AC_PLAYERBOTS_DISABLE_DEATH_KNIGHT_LOGIN: "1"' \
+        '      AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL: "60"' \
+        '      AC_PLAYERBOTS_RANDOM_BOT_MIN_LEVEL_CHANCE: "0.05"' \
+        '      AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL_CHANCE: "0.05"' \
+        '      AC_PLAYERBOTS_RANDOM_BOT_XPRATE: "0.1"' \
+        '      AC_PLAYERBOTS_USE_GROUND_MOUNT_AT_MIN_LEVEL: "40"' \
+        '      AC_PLAYERBOTS_USE_FAST_GROUND_MOUNT_AT_MIN_LEVEL: "60"' \
+        '      AC_PLAYERBOTS_USE_FLY_MOUNT_AT_MIN_LEVEL: "70"' \
+        '      AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_OUTDOOR_PVP: "20"' \
+        '      AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_TRAVEL_FLIGHT: "0"' \
         '      AC_AUCTION_HOUSE_BOT_ENABLE_SELLER: "true"' \
         '      AC_AUCTION_HOUSE_BOT_BUYER_ENABLED: "true"' \
         '      AC_MAP_UPDATE_INTERVAL: "10"' \
@@ -3214,6 +3407,25 @@ EOF
         '      AC_LEAVE_GROUP_ON_LOGOUT_ENABLED: "1"' \
         '      AC_UPDATES_ENABLE_DATABASES: "7"' \
         '      AC_ENABLE_PLAYER_SETTINGS: "1"' \
+        '      AC_INDIVIDUAL_PROGRESSION_ENFORCE_GROUP_RULES: "1"' \
+        '      AC_INDIVIDUAL_PROGRESSION_BOT_ACCOUNTS_MAX_LEVEL: "60"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_POWER_ADJUSTMENT: "0.6"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_HEALING_ADJUSTMENT: "0.5"' \
+        '      AC_INDIVIDUAL_PROGRESSION_TBCPOWER_ADJUSTMENT: "0.6"' \
+        '      AC_INDIVIDUAL_PROGRESSION_TBCHEALING_ADJUSTMENT: "0.5"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_2: "150"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_3: "200"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_4: "250"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_5: "300"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_6: "400"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_7: "500"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_8: "650"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_9: "750"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_10: "850"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_11: "1000"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_12: "1500"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_13: "2000"' \
+        '      AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_14: "2500"' \
         '      AC_ALLOW_TWO_SIDE_INTERACTION_AUCTION: "1"' \
         '      AC_ALLOW_TWO_SIDE_INTERACTION_CHAT: "1"' \
         '      AC_ALLOW_TWO_SIDE_INTERACTION_CALENDAR: "0"' \
@@ -3223,8 +3435,18 @@ EOF
         '      AC_ALLOW_TWO_SIDE_INTERACTION_ARENA: "0"' \
         '      AC_MAIL_DELIVERY_DELAY: "10"' \
         '      AC_CHAR_DELETE_METHOD: "1"' \
-        '      AC_RESPAWN_DYNAMIC_RATE_CREATURE: "10"' \
+        '      AC_ALL_FLIGHT_PATHS: "1"' \
+        '      AC_MIN_DUAL_SPEC_LEVEL: "30"' \
+        '      AC_NO_RESET_TALENTS_COST: "1"' \
+        '      AC_BATTLEGROUND_CAST_DESERTER: "0"' \
+        '      AC_BATTLEGROUND_GIVE_XPFOR_KILLS: "1"' \
+        '      AC_DUNGEON_FINDER_CAST_DESERTER: "0"' \
+        '      AC_DUNGEON_FINDER_DUNGEON_SELECTION_COOLDOWN: "45"' \
+        '      AC_DUNGEON_FINDER_OPTIONS_MASK: "5"' \
+        '      AC_PLAYER_SAVE_STATS_MIN_LEVEL: "1"' \
+        '      AC_RESPAWN_DYNAMIC_RATE_CREATURE: "15"' \
         '      AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT: "20"' \
+        '      AC_RESPAWN_DYNAMIC_MINIMUM_CREATURE: "90"' \
         '      AC_OLLAMA_CHAT_ENABLE: "0"' \
         '      AC_OLLAMA_CHAT_PROVIDER: "anthropic"' \
         '      AC_OLLAMA_CHAT_URL: "https://api.anthropic.com/v1/messages"' \
@@ -3375,6 +3597,20 @@ if should_run_phase "2.6"; then
         AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IS_FRIEND \
         AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD \
         AC_PLAYERBOTS_DATABASE_SYNCH_THREADS \
+        AC_PLAYERBOTS_BOT_ACTIVE_ALONE_SMART_SCALE_DIFF_LIMITFLOOR \
+        AC_PLAYERBOTS_ITERATIONS_PER_TICK \
+        AC_PLAYERBOTS_REACT_DELAY \
+        AC_PLAYERBOTS_GLOBAL_COOLDOWN \
+        AC_PLAYERBOTS_DISABLE_DEATH_KNIGHT_LOGIN \
+        AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL \
+        AC_PLAYERBOTS_RANDOM_BOT_MIN_LEVEL_CHANCE \
+        AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL_CHANCE \
+        AC_PLAYERBOTS_RANDOM_BOT_XPRATE \
+        AC_PLAYERBOTS_USE_GROUND_MOUNT_AT_MIN_LEVEL \
+        AC_PLAYERBOTS_USE_FAST_GROUND_MOUNT_AT_MIN_LEVEL \
+        AC_PLAYERBOTS_USE_FLY_MOUNT_AT_MIN_LEVEL \
+        AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_OUTDOOR_PVP \
+        AC_PLAYERBOTS_RPG_STATUS_PROB_WEIGHT_TRAVEL_FLIGHT \
         AC_AUCTION_HOUSE_BOT_ENABLE_SELLER \
         AC_AUCTION_HOUSE_BOT_BUYER_ENABLED \
         AC_ALLOW_TWO_SIDE_INTERACTION_AUCTION \
@@ -3395,10 +3631,39 @@ if should_run_phase "2.6"; then
         AC_GAME_TYPE \
         AC_UPDATES_ENABLE_DATABASES \
         AC_ENABLE_PLAYER_SETTINGS \
+        AC_INDIVIDUAL_PROGRESSION_ENFORCE_GROUP_RULES \
+        AC_INDIVIDUAL_PROGRESSION_BOT_ACCOUNTS_MAX_LEVEL \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_POWER_ADJUSTMENT \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_HEALING_ADJUSTMENT \
+        AC_INDIVIDUAL_PROGRESSION_TBCPOWER_ADJUSTMENT \
+        AC_INDIVIDUAL_PROGRESSION_TBCHEALING_ADJUSTMENT \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_2 \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_3 \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_4 \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_5 \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_6 \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_7 \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_8 \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_9 \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_10 \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_11 \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_12 \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_13 \
+        AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_14 \
         AC_MAIL_DELIVERY_DELAY \
         AC_CHAR_DELETE_METHOD \
+        AC_ALL_FLIGHT_PATHS \
+        AC_MIN_DUAL_SPEC_LEVEL \
+        AC_NO_RESET_TALENTS_COST \
+        AC_BATTLEGROUND_CAST_DESERTER \
+        AC_BATTLEGROUND_GIVE_XPFOR_KILLS \
+        AC_DUNGEON_FINDER_CAST_DESERTER \
+        AC_DUNGEON_FINDER_DUNGEON_SELECTION_COOLDOWN \
+        AC_DUNGEON_FINDER_OPTIONS_MASK \
+        AC_PLAYER_SAVE_STATS_MIN_LEVEL \
         AC_RESPAWN_DYNAMIC_RATE_CREATURE \
         AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT \
+        AC_RESPAWN_DYNAMIC_MINIMUM_CREATURE \
         AC_OLLAMA_CHAT_ENABLE \
         AC_OLLAMA_CHAT_PROVIDER \
         AC_OLLAMA_CHAT_URL \

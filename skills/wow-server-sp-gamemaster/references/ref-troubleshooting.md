@@ -87,7 +87,7 @@ Live stdout (not written to any file on disk):
 - `Random teleporting bot <Name>…` — normal periodic relocation, not an error
 
 ### docker logs ac-worldserver
-- `Random Bots Stats: 0 online` with all zeros — **NORMAL when no real player is logged in** (due to `AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER=1`)
+- `Random Bots Stats: 0 online` with all zeros — **NORMAL when no real player is logged in and `AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER=1`**. The installer default is `0` (since 2026-12-20): bots stay online without a player, so persistent zeros there mean the bots are not logging in
 
 ### Errors.log
 - `Table \`graveyard_zone\` incomplete: Zone <id> Team <0|1> does not have a linked graveyard` — an upstream **data gap**, functionally benign (the server falls back to the default graveyard). Triggered by playerbot deaths in zones AzerothCore ships no graveyard for, so it surfaces only after hours of uptime. Does break the "0 bytes = clean" signal. See **"`graveyard_zone` incomplete errors"** under Common Issues for the root cause and the exact fix SQL.
@@ -339,7 +339,7 @@ docker exec -it ac-database mysql -uroot -p<DOCKER_DB_ROOT_PASSWORD>
 
 ### "Random Bots Stats: 0 online" when player is logged in
 - Check `AC_PLAYERBOTS_ENABLED=1` in override.yml
-- Check `AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER=1` (bots should activate when you log in)
+- Check `AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER` (`1`: bots activate only once you log in; `0`, the installer default: they are online already)
 - Give it a few minutes — bots ramp up gradually
 - Run `playerbot rndbot stats` in worldserver console to check state
 

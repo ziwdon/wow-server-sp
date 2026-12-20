@@ -50,13 +50,15 @@ POLL_INTERVAL_SECONDS = 15
 
 @dataclass(frozen=True)
 class PresenceConfig:
-    announce_enabled: bool = False
+    # On by default (this server's live setting since 2026-09-20). The tracker
+    # seeds silently, so turning it on never announces sessions already online.
+    announce_enabled: bool = True
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "PresenceConfig":
         if not isinstance(raw, dict):
             raise ValueError("presence state must be an object")
-        enabled = raw.get("announce_enabled", False)
+        enabled = raw.get("announce_enabled", cls.announce_enabled)
         if not isinstance(enabled, bool):
             raise ValueError("announce_enabled must be a boolean")
         return cls(announce_enabled=enabled)
@@ -76,7 +78,7 @@ class PresenceStore:
             return PresenceConfig()
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
             log.warning("presence config %s unreadable; treating as disabled", self.config_path)
-            return PresenceConfig()
+            return PresenceConfig(announce_enabled=False)
 
     def save_config(self, cfg: PresenceConfig) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

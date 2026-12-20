@@ -143,9 +143,9 @@ server's internet address and which models and items were asked for — never a
 character or account name. Nothing is fetched that no one asked to see.
 
 **Stats.** AzerothCore saves a character's stats only when the setting
-`PlayerSave.Stats.MinLevel` is 1 or more (it is 0 by default, which never saves
-them). Set it on the **Settings** page; a character's stats then appear after
-its next logout. Leave `PlayerSave.Stats.SaveOnlyOnLogout` at 1 (the default).
+`PlayerSave.Stats.MinLevel` is 1 or more (AzerothCore's default 0 never saves
+them). The installer sets it to 1; on an older install set it on the
+**Settings** page. A character's stats then appear after its next logout. Leave `PlayerSave.Stats.SaveOnlyOnLogout` at 1 (the default).
 Until then the Stats tab says so and shows the current value.
 
 **The footer of the Armory page:**

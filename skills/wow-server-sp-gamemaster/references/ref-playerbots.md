@@ -14,7 +14,7 @@ grep -E "AC_PLAYERBOTS_(MIN|MAX)_RANDOM_BOTS" /opt/stacks/azerothcore/docker-com
 ```
 Pool = `RNDBOT*` accounts × up to 10 characters each (one per class). The installer default is 250 accounts (≈2500 characters), but the user may have chosen a different number.
 
-**Key default behavior:** `AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER=1` — rndbots are disabled when no real player is logged in. When you log in, the engine ramps bots toward `AC_PLAYERBOTS_MIN_RANDOM_BOTS`.
+**Key default behavior:** `AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER=0` (installer default since 2026-12-20, the live server's value) — rndbots stay logged in (`online=1`) even when no real player is online, and `AC_PLAYERBOTS_BOT_ACTIVE_ALONE=10` keeps about 10 % of the bots away from players active. An install from before that date shipped `1` (bots log in only while a real player is online, ramping toward `AC_PLAYERBOTS_MIN_RANDOM_BOTS`) unless the admin's Settings changed it; check `docker-compose.admin.yml` and `docker-compose.override.yml`.
 
 **Pool inflation from disabled classes:** If a class is blocked from logging in (e.g. `AC_PLAYERBOTS_DISABLE_DEATH_KNIGHT_LOGIN=1`), the module compensates by creating more accounts so it can still reach `MaxRandomBots` online. Each account effectively contributes only 9 usable characters instead of 10, so the module needs `ceil(MaxRandomBots / 9)` accounts rather than `ceil(MaxRandomBots / 10)`. The disabled-class characters (one per account) are created in the DB but remain permanently offline. This means the total character count in the DB will exceed `MaxRandomBots` by more than just the AddClass pool — the gap includes one permanently offline DK per rndbot account plus a small rounding slack. For example, with `MaxRandomBots=1500` and DKs disabled: 167 accounts are created (vs 150 without the restriction), yielding 167 offline DKs + 3 non-DK rounding slack = 170 offline rndbot chars, for a rndbot pool total of 1,670.
 
@@ -354,7 +354,7 @@ playerbot pmon reset            # Reset performance monitor
 | `AC_PLAYERBOTS_ENABLED` | `1` | Enable playerbots |
 | `AC_PLAYERBOTS_MIN_RANDOM_BOTS` | installer-set | Min rndbots to maintain (check override.yml) |
 | `AC_PLAYERBOTS_MAX_RANDOM_BOTS` | installer-set | Max rndbots (check override.yml) |
-| `AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER` | `1` | Disable rndbots when no real player online |
+| `AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER` | `0` (installer) | `1` = log rndbots out when no real player is online (cheapest idle realm); `0` keeps them online |
 | `AC_PLAYERBOTS_BOT_ACTIVE_ALONE` | `10` | % chance idle bots become active (10=best for performance) |
 | `AC_PLAYERBOTS_BOT_ACTIVE_ALONE_SMART_SCALE` | `1` | Auto-scale activity based on latency |
 | `AC_MAP_UPDATE_THREADS` | `4` | Map update threads |
@@ -402,8 +402,8 @@ Regardless of `BotActiveAlone`, bots are **always active** when:
 
 ## Expected Bot States
 
-### "Random Bots Stats: 0 online" — **This is normal** when no real player is logged in.
-`AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER=1` keeps bots offline when no real player is connected. Characters are **not deleted** — they're just `online=0` in the DB. When you log in, the engine ramps bots toward `AC_PLAYERBOTS_MIN_RANDOM_BOTS`.
+### "Random Bots Stats: 0 online" — normal **only** with `DisabledWithoutRealPlayer = 1` and no real player logged in.
+With `AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER=1` bots stay offline while no real player is connected. Characters are **not deleted** — they're just `online=0` in the DB. When you log in, the engine ramps bots toward `AC_PLAYERBOTS_MIN_RANDOM_BOTS`. The installer default (since 2026-12-20) is `0`: bots stay online without a player, so `0 online` there right after a world-server start just means the engine is still logging them in.
 
 ### Verify bot pool integrity
 ```bash

@@ -804,3 +804,129 @@ def test_a_spend_cap_400_is_reported_as_spend_limit(tmp_path):
     r = _run(stack, _stubs(tmp_path), FAKE_WS_ENV=AI_ENV_ON)
     assert _ai_lines(r) == ["[INFO] AI chat: on, 1 failure this boot, last: spend limit or rate limit (HTTP 400)"]
     assert "credit balance" not in r.stdout
+
+
+# Live-tuned installer defaults (2026-12-20): Check 8 accepts a key that
+# docker-compose.admin.yml sets instead (the last Compose layer wins), so a
+# server tuned in the admin app before they became defaults passes untouched.
+
+TUNED_CHANGED = {  # key: (value before 2026-12-20, installer value now)
+    "AC_PLAYERBOTS_BOT_ACTIVE_ALONE": ("0", "10"),
+    "AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER": ("1", "0"),
+    "AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD": ("0", "1"),
+    "AC_RESPAWN_DYNAMIC_RATE_CREATURE": ("10", "15"),
+}
+TUNED_NEW = ("AC_ALL_FLIGHT_PATHS", "AC_PLAYERBOTS_REACT_DELAY", "AC_PLAYER_SAVE_STATS_MIN_LEVEL",
+             "AC_INDIVIDUAL_PROGRESSION_VANILLA_PVP_KILL_REQUIREMENT_RANK_14",
+             "AC_RESPAWN_DYNAMIC_MINIMUM_CREATURE")
+
+
+def _pre_tuning_override() -> str:
+    """The installer override as a server installed before 2026-12-20 has it:
+    old values for the four changed keys, none of the new ones."""
+    lines = []
+    for line in _installer_override().splitlines():
+        key = line.strip().split(":", 1)[0]
+        if key in TUNED_CHANGED:
+            old, new = TUNED_CHANGED[key]
+            assert line.endswith(f'"{new}"'), line
+            line = line[: -len(f'"{new}"')] + f'"{old}"'
+        elif key in TUNED_NEW:
+            continue
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def _check8_fails(result) -> list[str]:
+    return [line for line in result.stdout.splitlines()
+            if line.startswith("[FAIL] docker-compose.override.yml missing line:")]
+
+
+def test_check_8_passes_the_installer_override_as_written(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    stack.joinpath("docker-compose.override.yml").write_text(_installer_override())
+    r = _run(stack, bind)
+    assert _check8_fails(r) == []
+    assert re.search(r"\[OK\] docker-compose.override.yml has all \d+ expected static AC_\* lines$", r.stdout, re.M)
+
+
+def test_check_8_accepts_tuned_settings_that_the_admin_overlay_sets(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    stack.joinpath("docker-compose.override.yml").write_text(_pre_tuning_override())
+    admin = "".join(f"      {key}: '{new}'\n" for key, (_, new) in TUNED_CHANGED.items())
+    admin += "".join(f"      {key}: '1'\n" for key in TUNED_NEW)
+    stack.joinpath("docker-compose.admin.yml").write_text(
+        "services:\n  ac-worldserver:\n    environment:\n" + admin)
+    r = _run(stack, bind)
+    assert _check8_fails(r) == []
+    count = len(TUNED_CHANGED) + len(TUNED_NEW)
+    assert f"({count} of them set by docker-compose.admin.yml instead)" in r.stdout
+
+
+def test_check_8_still_fails_a_tuned_line_that_neither_layer_sets(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    stack.joinpath("docker-compose.override.yml").write_text(_pre_tuning_override())
+    stack.joinpath("docker-compose.admin.yml").write_text(
+        "services:\n  ac-worldserver:\n    environment:\n      AC_ALL_FLIGHT_PATHS: '1'\n")
+    r = _run(stack, bind)
+    fails = _check8_fails(r)
+    assert not any("AC_ALL_FLIGHT_PATHS" in line for line in fails)
+    assert any(line.endswith(' AC_PLAYERBOTS_REACT_DELAY: "50"') for line in fails), fails
+    assert any(line.endswith(' AC_PLAYERBOTS_BOT_ACTIVE_ALONE: "10"') for line in fails), fails
+    _assert_complete_summary(r)
+
+
+XP_BASE = ("AC_RATE_XP_QUEST", "AC_RATE_XP_KILL", "AC_RATE_XP_EXPLORE", "AC_RATE_DROP_MONEY",
+           "AC_RATE_REPUTATION_GAIN", "AC_RATE_SKILL_DISCOVERY", "AC_RATE_DROP_ITEM_NORMAL",
+           "AC_RATE_DROP_ITEM_UNCOMMON", "AC_SKILL_GAIN_CRAFTING", "AC_SKILL_GAIN_GATHERING",
+           "AC_SKILL_GAIN_WEAPON", "AC_SKILL_GAIN_DEFENSE")
+XP_EXTRA = ("AC_RATE_XP_PET", "AC_RATE_XP_BATTLEGROUND_KILL_AB", "AC_RATE_XP_BATTLEGROUND_KILL_AV",
+            "AC_RATE_XP_BATTLEGROUND_KILL_EOTS", "AC_RATE_XP_BATTLEGROUND_KILL_IC",
+            "AC_RATE_XP_BATTLEGROUND_KILL_SOTA", "AC_RATE_XP_BATTLEGROUND_KILL_WSG",
+            "AC_RATE_XP_BATTLEGROUND_BONUS", "AC_RATE_XP_QUEST_DF", "AC_RATE_REWARD_QUEST_MONEY",
+            "AC_RATE_REWARD_BONUS_MONEY", "AC_RATE_REPUTATION_GAIN_AB", "AC_RATE_REPUTATION_GAIN_WSG")
+
+
+def _env_block(keys) -> str:
+    return "".join(f'      {key}: "3"\n' for key in keys)
+
+
+def _xp_stack(tmp_path, override_keys, admin_keys=()) -> subprocess.CompletedProcess[str]:
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    stack.joinpath("docker-compose.override.yml").write_text(
+        "services:\n  ac-worldserver:\n    environment:\n" + _env_block(override_keys))
+    if admin_keys:
+        stack.joinpath("docker-compose.admin.yml").write_text(
+            "services:\n  ac-worldserver:\n    environment:\n" + _env_block(admin_keys))
+    return _run(stack, bind)
+
+
+def _xp_extra_lines(result) -> list[str]:
+    return [line for line in result.stdout.splitlines() if "xtra XP rate overrides" in line]
+
+
+@pytest.mark.parametrize(("override_keys", "admin_keys", "expected"), [
+    (XP_BASE + XP_EXTRA, (), "[OK] All 13 extra XP rate overrides present (pet, battleground, Dungeon Finder, money)"),
+    (XP_BASE, XP_EXTRA, "[OK] No extra XP rate overrides in docker-compose.override.yml (x1 mode, or installed before 2026-12-20; 13 set by docker-compose.admin.yml)"),
+    # The owner may set any subset in the admin overlay.
+    (XP_BASE, XP_EXTRA[:3], "[OK] No extra XP rate overrides in docker-compose.override.yml (x1 mode, or installed before 2026-12-20; 3 set by docker-compose.admin.yml)"),
+    ((), XP_EXTRA[:1], "[OK] No extra XP rate overrides in docker-compose.override.yml (x1 mode, or installed before 2026-12-20; 1 set by docker-compose.admin.yml)"),
+    (XP_BASE, (), "[OK] No extra XP rate overrides in docker-compose.override.yml (x1 mode, or installed before 2026-12-20; 0 set by docker-compose.admin.yml)"),
+    ((), (), "[OK] No extra XP rate overrides in docker-compose.override.yml (x1 mode, or installed before 2026-12-20; 0 set by docker-compose.admin.yml)"),
+    (XP_BASE + XP_EXTRA[:5], (), "[FAIL] Extra XP rate overrides in partial state: 5 of 13 present (install writes all-or-nothing)"),
+    (XP_EXTRA, (), "[FAIL] Extra XP rate overrides (pet/battleground/Dungeon Finder/money) in docker-compose.override.yml without the 12 base XP rates (install writes them only for non-x1)"),
+    (XP_BASE + XP_EXTRA + XP_EXTRA[:1], (), "[FAIL] Extra XP rate overrides have duplicate keys in docker-compose.override.yml: AC_RATE_XP_PET:2"),
+])
+def test_check_9_extra_xp_rates_are_all_or_nothing(tmp_path, override_keys, admin_keys, expected):
+    r = _xp_stack(tmp_path, override_keys, admin_keys)
+    assert _xp_extra_lines(r) == [expected]
+
+
+def test_check_12_expects_the_extra_xp_rates_in_the_container_once_present(tmp_path):
+    r = _xp_stack(tmp_path, XP_BASE, XP_EXTRA)
+    assert "[FAIL] AC env var missing from ac-worldserver environment: AC_RATE_XP_PET" in r.stdout
+    r = _xp_stack(tmp_path / "none", XP_BASE)
+    assert "AC_RATE_XP_PET" not in r.stdout
+    r = _xp_stack(tmp_path / "subset", XP_BASE, XP_EXTRA[:1])
+    assert "[FAIL] AC env var missing from ac-worldserver environment: AC_RATE_XP_PET" in r.stdout
+    assert "AC_RATE_XP_BATTLEGROUND_KILL_AB" not in r.stdout
