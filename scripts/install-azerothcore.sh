@@ -1299,6 +1299,28 @@ pin_upstream_checkouts() {
     "${SCRIPT_SOURCE_DIR}/apply-local-patches.sh" "$STACK_DIR"
 }
 
+# Local custom SQL (scripts/sql/custom/db_<name>/*.sql): data fixes for gaps
+# in the upstream databases, e.g. the two missing graveyard_zone links. The
+# database import applies data/sql/custom/db_<name>/ once per file, after all
+# core updates, and records it in `updates`; the files must be idempotent.
+# Copied in Phase 1, before the first import (Phase 4) and the image build.
+stage_local_custom_sql() {
+    local src dir file base dest
+    src="${SCRIPT_SOURCE_DIR}/sql/custom"
+    [ -d "$src" ] || return 0
+    for dir in "$src"/db_*; do
+        [ -d "$dir" ] || continue
+        dest="${STACK_DIR}/data/sql/custom/$(basename "$dir")"
+        mkdir -p "$dest"
+        for file in "$dir"/*.sql; do
+            [ -f "$file" ] || continue
+            base="$(basename "$file")"
+            install -m 0644 "$file" "${dest}/${base}"
+            echo "Staged local custom SQL: data/sql/custom/$(basename "$dir")/${base}"
+        done
+    done
+}
+
 clone_or_verify_core_repo() {
     local url="https://github.com/mod-playerbots/azerothcore-wotlk.git"
     local branch="Playerbot"
@@ -2819,6 +2841,7 @@ if should_run_phase "1"; then
         "DustinHendrickson/mod-ollama-chat"
 
     pin_upstream_checkouts
+    stage_local_custom_sql
 
     # VERIFY Phase 1
     echo ""
