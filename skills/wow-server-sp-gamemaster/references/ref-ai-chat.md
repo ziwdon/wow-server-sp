@@ -49,12 +49,12 @@ In the installer's `docker-compose.override.yml` heredoc (and, for a live server
 | `AC_PLAYERBOTS_RANDOM_BOT_TALK` | `0` | `1` | Silence canned say/yell/General/LFG lines |
 | `AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS` | `0` | `1` | Silence dungeon suggestions |
 
-Every `OllamaChat.*` key (about 330) is editable on the admin Settings page (source file `mod_ollama_chat`), except the two secret keys (`OllamaChat.ApiKey`, `OllamaChat.ApiKeyHeader`).
+Every `OllamaChat.*` key (about 330) is editable on the admin Settings page (source file `mod_ollama_chat`), except the two secret keys (`OllamaChat.ApiKey`, `OllamaChat.ApiKeyHeader`) and the three keys that decide where the key is sent (`OllamaChat.Url`, `OllamaChat.Provider`, `OllamaChat.VerifyCertificates`: shown read-only with "changes where the API key is sent; edit docker-compose.override.yml by hand", and Apply refuses them server-side). Change those three only by hand in `docker-compose.override.yml`, then recreate the world server.
 
 ## Cost
 
 - Haiku 5.5: $0.10 per million input tokens, $0.50 per million output tokens (prompts up to 100K tokens). A reply is roughly 2,000 input + 150 visible output tokens ≈ **$0.28 per 1,000 replies**, plus the model's thinking tokens (billed as output; measure them with the smoke test below). Ambient chatter while playing adds an estimated $1–3 per month. Expected total: a few dollars a month for two players.
-- **Spend cap: set a $10/month limit in the Anthropic Console** (console.anthropic.com → limits). Nothing in this repo enforces a dollar limit. When the cap is reached the API answers HTTP 429 and the AI chat card shows `spend limit or rate limit`.
+- **Spend cap: set a $10/month limit in the Anthropic Console** (console.anthropic.com → limits). Nothing in this repo enforces a dollar limit. When the cap is reached the API answers with an HTTP 400 naming the usage limit or the credit balance (sometimes 402 or 429), and the AI chat card and Check 28 show `spend limit or rate limit`.
 - Levers in the admin Settings page, cheapest first to give up: `OllamaChat.EnableRandomChatter = 0`; then `EnableGuildRandomAmbientChatter = 0` and `EnableGuildEventChatter = 0`; then `EnableEventChatter = 0`; then a lower `OllamaChat.RateLimit.GlobalPerMinute`. If `/say` feels crowded: lower `PlayerReplyChance.Say` or set `MaxBotsToPick = 1`. Each change is an Apply (world-server restart).
 - Watch usage in the Console for the first week.
 
@@ -67,7 +67,7 @@ Every `OllamaChat.*` key (about 330) is editable on the admin Settings page (sou
    (umask 077 && nano /opt/stacks/azerothcore/secrets/ollama-chat.env)
    chmod 600 /opt/stacks/azerothcore/secrets/ollama-chat.env
    ```
-   Content, one line: `AC_OLLAMA_CHAT_API_KEY=<key>`. Requirements: file mode 600, owned by you, dir `secrets/` mode 700. Compose reads this file as you for **every** stack command (also the boot unit's): a root-owned or unreadable file makes all of them fail. A missing file is fine (`required: false`). Keep your own copy of the key: it is never in a backup.
+   Content, **one line, no quotes, no spaces**: `AC_OLLAMA_CHAT_API_KEY=<key>` (blank and `#` lines are allowed, nothing else). Compose parses this file for every stack command, also while the chat is off: a quote, a space or a second variable makes **every** `docker compose` command of the stack fail (Start, Restart, Apply, the boot unit), and on an unterminated quote Compose prints the value in its error. The repo's scripts and the admin redact that, and upgrade preflight, Check 28, the admin card and the installer's last screen flag such a file (they match line shapes only, never print a line). Requirements: file mode 600, owned by you, dir `secrets/` mode 700. Compose reads this file as you for **every** stack command (also the boot unit's): a root-owned or unreadable file makes all of them fail. A missing file is fine (`required: false`). Keep your own copy of the key: it is never in a backup.
 3. *(Optional, billed)* run the smoke test below.
 4. **Switch it on** — one of:
    - **Admin Settings:** search `OllamaChat.Enable`, set `1`, **Apply**. That writes `AC_OLLAMA_CHAT_ENABLE=1` to `docker-compose.admin.yml` and restarts the world server; the restart recreates the container, which then reads the key file.
@@ -104,13 +104,14 @@ Read-only card next to the others on the dashboard (refreshes every 60 s). It re
 | `Not installed` | grey | No `modules/mod-ollama-chat` (a stack not yet cut over to the five-repo pins) |
 | `World server not running` | grey | Press Start |
 | `Off` | grey | `OllamaChat.Enable = 0` |
-| `Key file missing` | grey | Enabled, but `secrets/ollama-chat.env` does not exist (only its presence is checked, never its content) |
+| `Key file unusable — fix it (one line, no quotes, no spaces)` | red | `secrets/ollama-chat.env` exists but is unreadable or not exactly one `AC_OLLAMA_CHAT_API_KEY=<key>` line: every Start, Restart and Apply fails until it is fixed (shown even when chat is off; only line shapes are checked, nothing is kept or shown) |
+| `Key file missing` | grey | Enabled, but `secrets/ollama-chat.env` does not exist |
 | `Working — no failures since the server started` | green | No failure lines this boot. The module logs no success lines, so this does not prove a reply was sent |
 | `<N> failures since the server started, last <HH:MM UTC> (<reason>)` | amber | The last failure is over 15 minutes old; it may have recovered |
 | `Failing — <N> failures, last <HH:MM UTC> (<reason>)` | red | Last failure under 15 minutes old, or the reason is `key rejected` / `no HTTPS support in this build` (those never recover by themselves) |
 | `Status unknown` | grey | Docker could not be asked, or `Server.log` is missing/unreadable (the reason is shown below) |
 
-The reason may carry an HTTP status, e.g. `(key rejected, HTTP 401)`. Counts reset at every world-server start. Times are when the admin first saw the line (`Server.log` has no timestamps here); after an admin restart the card adds `Times approximate since admin restart <HH:MM UTC>`. The card shows `Check spend at console.anthropic.com` as a reminder; the admin never calls the Anthropic API. Raw log lines are never shown (a provider message is untrusted text): only the reason, count and status.
+The reason may carry an HTTP status, e.g. `(key rejected, HTTP 401)`. Counts reset at every world-server start (the card ignores `Server.log` until the new boot has written it, so the previous session's failures are not shown again; it says `Status unknown` for those few seconds). Times are when the admin first saw the line (`Server.log` has no timestamps here); after an admin restart the card adds `Times approximate since admin restart <HH:MM UTC>`. The card shows `Check spend at console.anthropic.com` as a reminder; the admin never calls the Anthropic API. Raw log lines are never shown (a provider message is untrusted text): only the reason, count and status.
 
 A reply that comes back empty (all thinking, no `[Ollama Chat]` line) cannot be counted: the bot just stays silent. The smoke test is how that is caught.
 
@@ -119,9 +120,9 @@ A reply that comes back empty (all thinking, no `[Ollama Chat]` line) cannot be 
 | Reason | Cause | What to do |
 |---|---|---|
 | `key rejected` | HTTP 401/403, or the module's `The provider rejected the credentials` line | The key is wrong, revoked or disabled. Create a new key in the Console, write it to the key file (check there is no stray quote or space), Restart |
-| `spend limit or rate limit` | HTTP 429: the Console monthly spend limit is reached, or Anthropic's rate limit (the module retries a 429 twice, up to 15 s) | Check Usage/Limits in the Console. Raise the limit or wait for the next month; if it is the rate limit, lower `RateLimit.GlobalPerMinute` / turn ambient chatter off |
+| `spend limit or rate limit` | HTTP 402, HTTP 429, or a 400 whose message names a usage limit or the credit balance: the Console monthly spend limit is reached, credits ran out, or Anthropic's rate limit (the module retries a 429 twice, up to 15 s) | Check Usage/Limits in the Console. Raise the limit or wait for the next month; if it is the rate limit, lower `RateLimit.GlobalPerMinute` / turn ambient chatter off |
 | `Anthropic unavailable` | HTTP 5xx (529 = overloaded) | Nothing to fix locally; wait (status.anthropic.com). Turns amber after 15 min without new failures |
-| `request rejected` | Any other 4xx: usually a setting (Temperature not `1.0`, wrong model id or URL, a `ThinkMode` other than `off`), or a billing problem (402, or a 400 saying the credit balance is too low) | Compare the `OllamaChat.*` values in Settings with "Settings this server ships"; check billing/credits in the Console; the smoke test shows the status for the shipped shape |
+| `request rejected` | Any other 4xx: usually a setting (Temperature not `1.0`, wrong model id or URL, a `ThinkMode` other than `off`) | Compare the `OllamaChat.*` values in Settings with "Settings this server ships"; check billing/credits in the Console; the smoke test shows the status for the shipped shape |
 | `no HTTPS support in this build` | The world server was compiled without OpenSSL, so no `https://` request can be made | Not fixable in Settings. The upgrade's `stage` refuses such a build; rebuild the world server with OpenSSL (`libssl-dev` in the build) and report it |
 | `network error` | Connection, DNS, TLS or timeout errors, and the module's worker/delivery exceptions | Check the server's internet access (`curl -sI https://api.anthropic.com` from the host), DNS and firewall. Short blips recover by themselves |
 | `no answer (all thinking)` | The model spent the whole reply on thinking and returned no text | Occasional: harmless. Frequent: run the smoke test and report the thinking share (the fix is the thinking-off patch) |
@@ -139,12 +140,13 @@ A reply that comes back empty (all thinking, no `[Ollama Chat]` line) cannot be 
 [INFO] AI chat: status unknown (Server.log unreadable)
 [INFO] AI chat: on, no failures this boot
 [INFO] AI chat: on, 3 failures this boot, last: key rejected (HTTP 401)
-[INFO] AI chat key file: ok (mode 600, owner <user>, secrets/ 700)
+[INFO] AI chat key file: ok (mode 600, owner <user>, secrets/ 700, one key line)
 [INFO] AI chat key file: needs attention: mode 644 (want 600)
+[INFO] AI chat key file: needs attention: line 1 is malformed (want one line AC_OLLAMA_CHAT_API_KEY=<key>: no quotes, no spaces); …
 [INFO] AI chat key file: absent; secrets/ mode 755 (want 700)
 ```
 
-The key-file line uses `test`/`stat` only. Run the verifier as the install user: the owner check compares the file's owner with the user running it. "not readable by <user>" means every `docker compose` command of the stack fails — fix that first.
+The key-file line uses `test`/`stat` and a line-shape match (counts and line numbers, never a line's text). Run the verifier as the install user: the owner check compares the file's owner with the user running it. "not readable by <user>" or a malformed line means every `docker compose` command of the stack fails — fix that first. `upgrade-azerothcore.sh preflight` FAILs on such a file even without an Enable pin.
 
 ## Troubleshooting
 
@@ -170,6 +172,8 @@ The key-file line uses `test`/`stat` only. Run the verifier as the install user:
 
 **Every `docker compose` command fails with a permission error on `secrets/ollama-chat.env`** → the file exists but is not readable by you (often created with `sudo`): `sudo chown $USER: /opt/stacks/azerothcore/secrets/ollama-chat.env && chmod 600 …`.
 
+**Every `docker compose` command fails with `failed to read …/ollama-chat.env: line N: …`** → the file is malformed (a quote, a space, `export`, a second variable, Windows line endings). Rewrite it as one line `AC_OLLAMA_CHAT_API_KEY=<key>`, no quotes, no spaces. If the error was printed somewhere unredacted (e.g. a `docker compose` you typed yourself), treat the key as exposed and rotate it.
+
 **After a restore onto a new machine:** archives never contain the key, but `docker-compose.admin.yml` may still say `Enable = 1`. `restore-azerothcore.sh` notes `AI chat key file missing: create secrets/ollama-chat.env (mode 600) before enabling chat`, and the card shows `Key file missing` until you write the file and Restart.
 
 **Other providers:** the module also speaks the OpenAI format (e.g. Mistral). A switch would be `OllamaChat.Provider = openai`, that provider's URL and model, and its own key in the same key file; it is **not verified** on this server.
@@ -178,6 +182,6 @@ The key-file line uses `test`/`stat` only. Run the verifier as the install user:
 
 - The key is never in a backup archive (and therefore never in Proton Drive): `backup.sh` stages named items only, and drops any staged `secrets`/`ollama-chat.env` path unread.
 - The key is never in `docker-compose.admin.yml`: Settings shows `OllamaChat.ApiKey`/`OllamaChat.ApiKeyHeader` only as `(set, hidden)` / `(not set)` and refuses to edit them, and Apply refuses while `admin.yml` holds `AC_OLLAMA_CHAT_API_KEY*` ("remove it by hand"). A restored overlay holding them is rejected.
-- The key is never printed: no repo script, verifier line or admin page reads or shows it (scripts check the file with `test`/`stat` only; the smoke test reads it inside Python). The module itself never logs it.
-- The rehearsal never gets the key.
+- The key is never printed: no repo script, verifier line or admin page reads or shows it (scripts check the file with `test`/`stat` and a line-shape match that yields counts and line numbers only; the admin card does the same shape scan in Python and keeps nothing; the smoke test reads it inside Python). The module itself never logs it. Every `docker compose` error the scripts or the admin show passes a redactor first (`redact_secrets`), because Compose quotes a value it cannot parse.
+- The rehearsal never gets the key. It does check the module set itself up: its `mod_ollama_chat_*` tables exist in the restored `acore_characters`, and the candidate logged `[Ollama Chat] Config loaded: Enabled = …` (`true` when the rehearsal's settings turn chat on). With Enable on and no key it also logs a warning that `OllamaChat.ApiKey is empty` — expected there, and no request is sent (a rehearsal has no player chat).
 - Don't run `docker compose config` and share its output, or `docker exec ac-worldserver env` without a filter: both include the key once it is set.

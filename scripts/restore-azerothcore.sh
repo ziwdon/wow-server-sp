@@ -128,6 +128,24 @@ log() {
     echo "[$(date '+%F %T')] $*"
 }
 
+# redact_secrets / with_redacted_stderr: verbatim copies of scripts/lib/ai-chat.sh
+# (this script runs without lib/; test_ai_chat_settings.py keeps them equal).
+# Compose parses ac-worldserver's optional env_file secrets/ollama-chat.env
+# for every command of the stack and, on a line it cannot parse, quotes the
+# value (the AI chat key) in its error: every compose stderr goes through
+# redact_secrets.
+redact_secrets() {
+    sed -u -E \
+        -e 's/sk-an[t]-[A-Za-z0-9_-]+/[redacted]/g' \
+        -e 's/(unterminated quoted value).*/\1 [redacted]/' \
+        -e '/unterminated quoted value \[redacted\]$/!s/(ollama-chat\.env: line [0-9]+: ).*/\1[redacted]/' \
+        -e 's/(AC_OLLAMA_CHAT_API_KEY(_HEADER)?["'"'"']?[[:space:]]*[=:][[:space:]]*)[^<[:space:]].*/\1[redacted]/'
+}
+
+with_redacted_stderr() {
+    { "$@" 2>&1 1>&3 3>&- | redact_secrets >&2; return "${PIPESTATUS[0]}"; } 3>&1
+}
+
 # Bounded, symlink-free extraction: validates every member (count, name
 # safety, type, per-member and total expanded size) before writing anything,
 # then writes regular files/dirs only beneath $2 without following links.
@@ -423,7 +441,7 @@ stop_worldserver_for_restore() {
 recreate_and_verify_worldserver() {
     local started_at status elapsed=0
     log "Recreating ${WORLD_CONTAINER} from the restored Compose configuration..."
-    if ! (cd "${STACK_DIR}" && docker compose up -d --force-recreate --no-deps "${WORLD_CONTAINER}"); then
+    if ! (cd "${STACK_DIR}" && with_redacted_stderr docker compose up -d --force-recreate --no-deps "${WORLD_CONTAINER}"); then
         echo "ERROR: Could not recreate ${WORLD_CONTAINER} from restored Compose files." >&2
         return 1
     fi

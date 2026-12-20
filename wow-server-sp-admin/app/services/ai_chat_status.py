@@ -26,7 +26,16 @@ matching lines; ``scripts/tests/test_ai_chat_patterns_parity.py`` keeps both equ
 reason, the count and the HTTP status ever leave this module: a raw line (it can carry a
 provider message, which is untrusted text) is never stored or rendered. Of the world server's
 environment only ``AC_OLLAMA_CHAT_ENABLE`` is read (the list also holds
-``AC_OLLAMA_CHAT_API_KEY``); the key file is checked with ``os.path.isfile`` and never opened.
+``AC_OLLAMA_CHAT_API_KEY``). The key file is only line-shape scanned (``key_file_state``:
+exactly one ``AC_OLLAMA_CHAT_API_KEY=<key>`` line, the same rule as
+``scripts/lib/ai-chat.sh``), because Compose parses it for every command of the stack and a
+malformed one makes Start, Restart and Apply fail; its bytes are never stored, logged or
+returned, only ``missing`` / ``ok`` / ``unusable``.
+
+A new world-server boot (``StartedAt`` changed) truncates ``Server.log`` a moment after the
+container starts, so the scanner accepts the file only once its mtime is strictly after
+``StartedAt`` (the rule of ``upgrade-azerothcore.sh``'s ``server_log_is_current``); until then
+the previous session's failures are not counted again.
 
 Standard library only (docker is imported lazily): the parity test imports this file by path.
 """
@@ -116,10 +125,63 @@ _HTTP_STATUS = re.compile(r"HTTP ([0-9]{3})(:|$)")
 _CREDENTIALS_STATUS = re.compile(r"\[Ollama Chat\] The provider rejected the credentials \(HTTP ([0-9]{3})\)")
 _POST_ERROR = re.compile(r"\[Ollama Chat\] HTTP POST to [^ ]* failed: (.*)$")
 _CONF_ENABLE = re.compile(r'^[ \t]*OllamaChat\.Enable[ \t]*=[ \t]*"?([0-9]+)"?[ \t]*$')
+# The key file's accepted shape (scripts/lib/ai-chat.sh AI_CHAT_KEY_LINE_RE / _IGNORED_RE).
+_KEY_LINE = re.compile(rb"AC_OLLAMA_CHAT_API_KEY=[A-Za-z0-9_-]+")
+KEY_FILE_MAX_BYTES = 64 * 1024
+_STARTED_AT = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$")
 
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def started_epoch(value: str | None) -> float | None:
+    """Docker's ``State.StartedAt`` (RFC 3339, nanoseconds) as epoch seconds, or ``None``
+    when it is missing, unparseable or Docker's zero time."""
+    m = _STARTED_AT.match(value or "")
+    if not m:
+        return None
+    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
+    try:
+        stamp = datetime.fromisoformat(m.group(1) + zone)
+    except ValueError:
+        return None
+    if stamp.year < 2000:
+        return None
+    fraction = float("0" + m.group(2)) if m.group(2) else 0.0
+    return stamp.timestamp() + fraction
+
+
+def key_file_state(path: Path) -> str:
+    """``missing``, ``ok`` or ``unusable`` (unreadable, over 64 KiB, or not exactly one
+    ``AC_OLLAMA_CHAT_API_KEY=<key>`` line besides blank and ``#`` lines).
+
+    A line-shape scan only: the bytes stay in this function and are never stored,
+    logged or returned.
+    """
+    if not os.path.exists(path):
+        return "missing"
+    try:
+        with open(path, "rb") as handle:  # noqa: PTH123 - binary scan, nothing kept
+            data = handle.read(KEY_FILE_MAX_BYTES + 1)
+    except OSError:
+        return "unusable"
+    try:
+        if len(data) > KEY_FILE_MAX_BYTES:
+            return "unusable"
+        keys = 0
+        lines = data.split(b"\n")
+        if lines and lines[-1] == b"":
+            lines.pop()
+        for line in lines:
+            if not line.strip() or line.lstrip().startswith(b"#"):
+                continue
+            if not _KEY_LINE.fullmatch(line):
+                return "unusable"
+            keys += 1
+        return "ok" if keys == 1 else "unusable"
+    finally:
+        del data
 
 
 def line_kind(line: str) -> str | None:
@@ -130,10 +192,18 @@ def line_kind(line: str) -> str | None:
     return None
 
 
-def _status_reason(status: int) -> str:
+# A 400 whose provider message names one of these (case-insensitive) is Anthropic's
+# spend-cap answer ("Your credit balance is too low …", "You have reached your specified
+# API usage limits …"), like a 402. The message is only matched, never kept.
+SPEND_CAP_MESSAGES = ("usage limit", "credit balance")
+
+
+def _status_reason(status: int, message: str = "") -> str:
     if status in (401, 403):
         return KEY_REJECTED
-    if status == 429:
+    if status in (402, 429):
+        return RATE_LIMIT
+    if status == 400 and any(text in message.lower() for text in SPEND_CAP_MESSAGES):
         return RATE_LIMIT
     if 500 <= status <= 599:
         return UNAVAILABLE
@@ -146,7 +216,7 @@ def _error_part_reason(error: str) -> tuple[str, int | None]:
     m = _HTTP_STATUS.match(error)
     if m:
         status = int(m.group(1))
-        return _status_reason(status), status
+        return _status_reason(status, error), status
     if error.startswith(NO_OPENSSL_TEXT):
         return NO_HTTPS, None
     if error in TRANSPORT_ERRORS:
@@ -191,7 +261,7 @@ def combine(event: tuple[str, int | None], extra: tuple[str, int | None]) -> tup
 
 @dataclass(frozen=True)
 class AiChatStatus:
-    state: str  # off | not_installed | not_running | key_missing | ok | amber | red | unknown
+    state: str  # off | not_installed | key_unusable | not_running | key_missing | ok | amber | red | unknown
     count: int
     last_reason: str | None
     last_status: int | None
@@ -252,6 +322,7 @@ class AiChatScanner:
                 if self._started_at is not None and started_at != self._started_at:
                     self._reset()  # a new world-server boot truncates Server.log
                 self._started_at = started_at
+            boot_epoch = started_epoch(self._started_at)
             try:
                 handle = open(self._path, "rb")  # noqa: SIM115 - closed below
             except FileNotFoundError:
@@ -264,6 +335,11 @@ class AiChatScanner:
                 return
             with handle:
                 st = os.fstat(handle.fileno())
+                if boot_epoch is not None and st.st_mtime <= boot_epoch:
+                    # Still the previous session's file: this boot has not truncated it yet.
+                    self._readable = False
+                    self._read_detail = "Server.log not yet written by this world-server boot"
+                    return
                 if (self._ino is not None and st.st_ino != self._ino) or st.st_size < self._offset:
                     self._reset()  # replaced or truncated
                 self._ino = st.st_ino
@@ -318,8 +394,11 @@ class AiChatScanner:
         installed: bool,
         running: bool | None,
         key_present: bool,
+        key_unusable: bool = False,
     ) -> AiChatStatus:
-        """The card state. ``running=None`` means Docker could not be asked."""
+        """The card state. ``running=None`` means Docker could not be asked. An unusable key
+        file comes right after "not installed": it breaks every compose command (Start too),
+        whether the chat is on or off."""
         with self._lock:
             now = self._now()
 
@@ -337,6 +416,8 @@ class AiChatScanner:
 
             if not installed:
                 return status("not_installed")
+            if key_unusable:
+                return status("key_unusable")
             if running is None:
                 return status("unknown", "Could not ask Docker about the world server")
             if not running:
@@ -386,14 +467,17 @@ def _enabled_from_conf(conf: Path) -> bool | None:
 
 def collect_inputs(docker_client: Any, ac_root: Path) -> dict:
     """The card's inputs: ``installed``, ``running`` (``None`` = Docker unreachable),
-    ``started_at``, ``enabled`` (``None`` = unknown) and ``key_present``.
+    ``started_at``, ``enabled`` (``None`` = unknown), ``key_present`` and ``key_state``
+    (``missing`` / ``ok`` / ``unusable``).
 
     Reads only ``AC_OLLAMA_CHAT_ENABLE`` out of the container's ``Config.Env``; the env list
-    is never stored, logged or returned. The key file is stat'ed, never opened.
+    is never stored, logged or returned. The key file is only line-shape scanned
+    (``key_file_state``); none of its bytes leave that function.
     """
     ac_root = Path(ac_root)
     installed = (ac_root / "modules" / "mod-ollama-chat").is_dir()
-    key_present = os.path.isfile(ac_root / "secrets" / "ollama-chat.env")
+    key_state = key_file_state(ac_root / "secrets" / "ollama-chat.env")
+    key_present = key_state != "missing"
     running: bool | None = None
     started_at: str | None = None
     env_found, enabled = False, None
@@ -420,6 +504,7 @@ def collect_inputs(docker_client: Any, ac_root: Path) -> dict:
         "started_at": started_at,
         "enabled": enabled,
         "key_present": key_present,
+        "key_state": key_state,
     }
 
 
@@ -461,6 +546,7 @@ class AiChatMonitor:
             installed=inputs["installed"],
             running=inputs["running"],
             key_present=inputs["key_present"],
+            key_unusable=inputs["key_state"] == "unusable",
         )
 
     def start(self) -> None:
@@ -508,6 +594,11 @@ def reset_monitor() -> None:
 # --- card copy (spec 6.5) ---
 
 CONSOLE_HINT = "Check spend at console.anthropic.com"
+KEY_UNUSABLE_VALUE = "Key file unusable — fix it (one line, no quotes, no spaces)"
+KEY_UNUSABLE_HINT = (
+    "secrets/ollama-chat.env must hold exactly one line AC_OLLAMA_CHAT_API_KEY=<key>; "
+    "until then every Start, Restart and Apply fails"
+)
 
 
 def _hhmm(value: datetime) -> str:
@@ -538,6 +629,8 @@ def card_view(status: AiChatStatus | None) -> dict:
         "off": "Off",
         "key_missing": "Key file missing",
     }
+    if status.state == "key_unusable":
+        return {"value": KEY_UNUSABLE_VALUE, "tone": "red", "sub": None, "note": None, "hint": KEY_UNUSABLE_HINT}
     if status.state in grey:
         hint = CONSOLE_HINT if status.state == "key_missing" else None
         return {"value": grey[status.state], "tone": "grey", "sub": None, "note": None, "hint": hint}

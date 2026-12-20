@@ -116,7 +116,7 @@ Then re-run the installer to continue past this pause.
 
 The install ends by printing the owner steps; AI chat stays **off** until they are done (full guide: `ref-ai-chat.md`):
 1. Create a key in the Anthropic Console and set a monthly spend limit there ($10).
-2. Write it, as your normal user (not `sudo`), to `/opt/stacks/azerothcore/secrets/ollama-chat.env` as one line `AC_OLLAMA_CHAT_API_KEY=<key>`: `(umask 077 && nano /opt/stacks/azerothcore/secrets/ollama-chat.env)`, then `chmod 600` it. Keep your own copy; it is never in a backup archive.
+2. Write it, as your normal user (not `sudo`), to `/opt/stacks/azerothcore/secrets/ollama-chat.env` as one line `AC_OLLAMA_CHAT_API_KEY=<key>` (one line, no quotes, no spaces: anything else makes every `docker compose` command of the stack fail): `(umask 077 && nano /opt/stacks/azerothcore/secrets/ollama-chat.env)`, then `chmod 600` it. Keep your own copy; it is never in a backup archive.
 3. Admin app → Settings → `OllamaChat.Enable = 1` → Apply (recreates the world server, which then reads the key file).
 
 ## Configuration Captured at Install Time

@@ -250,7 +250,9 @@ confirm() {
     [ "$reply" = "$word" ] || die "aborted (confirmation not given)"
 }
 
-compose() { (cd "$STACK_DIR" && docker compose "$@"); }
+# Compose stderr is redacted: on an AI chat key file it cannot parse, Compose
+# fails every command of the stack and quotes the value in its error.
+compose() { (cd "$STACK_DIR" && with_redacted_stderr docker compose "$@"); }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 env_value() {
@@ -876,13 +878,24 @@ preflight_checks() {
         check_that "docker compose $(docker compose version --short 2>/dev/null || echo unknown) supports optional env_file (>= 2.24)" \
             "docker compose $(docker compose version --short 2>/dev/null || echo unknown) is older than 2.24; it rejects the override's optional env_file" \
             compose_version_at_least 2 24
-        # Turning the chat on needs the owner's key file (test/stat only, never read).
+        # Turning the chat on needs the owner's key file (test/stat and a
+        # line-shape match only; no line of it is ever printed).
         if ai_chat_pins_enable ${PINS[@]+"${PINS[@]}"}; then
             problems="$(ai_chat_key_file_problems "$STACK_DIR")"
             if [ -z "$problems" ]; then
-                check_ok "AI chat key file $STACK_DIR/$AI_CHAT_KEY_FILE_REL ready (mode 600, owner $(id -un 2>/dev/null || echo "uid $EUID"), dir 700)"
+                check_ok "AI chat key file $STACK_DIR/$AI_CHAT_KEY_FILE_REL ready (mode 600, owner $(id -un 2>/dev/null || echo "uid $EUID"), dir 700, one key line)"
             else
                 check_fail "--pin turns AI chat on, but its key file is not ready:"
+                sed -n 's/^/           /p' <<< "$problems"
+            fi
+        else
+            # Chat off or not: a key file that exists but cannot be parsed or
+            # read fails every compose command of the stack once the override
+            # has its env_file (the cutover adds it), the boot unit's too, and
+            # Compose quotes the value it cannot parse in that error.
+            problems="$(ai_chat_key_file_unusable "$STACK_DIR")"
+            if [ -n "$problems" ]; then
+                check_fail "AI chat key file $STACK_DIR/$AI_CHAT_KEY_FILE_REL exists but is unusable (every docker compose command of the stack would fail):"
                 sed -n 's/^/           /p' <<< "$problems"
             fi
         fi
@@ -1254,7 +1267,7 @@ rehearsal_env() {
     # on an --internal network, so the module cannot reach a provider either.
     [ ! -e "$REH_WORK/no-ai-chat-key.env" ] || die "$REH_WORK/no-ai-chat-key.env must not exist"
     (umask 077 && cd "$src" && OLLAMA_CHAT_ENV_FILE="$REH_WORK/no-ai-chat-key.env" \
-        docker compose --env-file "$STACK_DIR/.env" -f docker-compose.yml \
+        with_redacted_stderr docker compose --env-file "$STACK_DIR/.env" -f docker-compose.yml \
         -f "$REH_WORK/override.yml" -f "$REH_WORK/admin.yml" config --format json > "$REH_WORK/compose.json")
     python3 -I - "$REH_WORK/compose.json" "$src/conf/dist/env.ac" "$password" "$REHEARSAL_BOTS" \
         "$REH_WORK/override.yml" "$REH_WORK/admin.yml" "$REH_WORK/overlay-keys.txt" > "$out" <<'PY'
@@ -1469,6 +1482,58 @@ PY
         check_info "Errors.log has $(wc -l < "$REH_WORK/logs/Errors.log") line(s); first: $(head -n 1 "$REH_WORK/logs/Errors.log")"
     else
         check_ok "Errors.log is empty"
+    fi
+    if has_spec mod-ollama-chat; then
+        rehearsal_ai_chat_checks
+    fi
+}
+
+# rehearsal_ai_chat_tables SRC_ROOT — the acore_characters tables the staged
+# mod-ollama-chat creates: every CREATE TABLE name mod_ollama_chat_* in its
+# characters SQL (sorted, unique; names are [a-z0-9_] only).
+rehearsal_ai_chat_tables() {
+    local sql_dir="$1/modules/mod-ollama-chat/data/sql"
+    [ -d "$sql_dir" ] || return 0
+    find "$sql_dir" -path '*characters*' -type f -name '*.sql' -exec cat {} + 2>/dev/null \
+        | { grep -ioE 'create[[:space:]]+table[[:space:]]+(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?`?mod_ollama_chat_[a-z0-9_]+' || true; } \
+        | grep -oE 'mod_ollama_chat_[a-z0-9_]+' | LC_ALL=C sort -u
+}
+
+# The module's own startup proof (plan amendment R12): its tables were created
+# in the restored characters DB, and the candidate logged its config line —
+# with Enabled = true when the rehearsal's settings turn the chat on. (With no
+# key and the --internal network every request would fail; a rehearsal has no
+# player chat, so none is sent.)
+rehearsal_ai_chat_checks() {
+    local tables n expected list name want log_file line
+    tables="$(rehearsal_ai_chat_tables "$(staging_src)")"
+    if [ -z "$tables" ]; then
+        check_fail "mod-ollama-chat: no CREATE TABLE mod_ollama_chat_* found in the staged module's characters SQL"
+    else
+        expected="$(wc -l <<< "$tables")"
+        list=""
+        while IFS= read -r name; do list+="${list:+,}'${name}'"; done <<< "$tables"
+        n="$(rmysql -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='acore_characters' AND table_name IN (${list})")"
+        check_that "mod-ollama-chat tables created in acore_characters (${n}/${expected})" \
+            "mod-ollama-chat tables missing in acore_characters: ${n:-unknown} of ${expected} ($(tr '\n' ' ' <<< "$tables"))" \
+            [ "$n" = "$expected" ]
+    fi
+    want=""
+    if ai_chat_pins_enable ${PINS[@]+"${PINS[@]}"} \
+        || ai_chat_pins_enable "$(grep -a -m1 '^AC_OLLAMA_CHAT_ENABLE=' "$REH_WORK/world.env" 2>/dev/null || true)"; then
+        want=true
+    fi
+    log_file="$REH_WORK/logs/Server.log"
+    [ -f "$log_file" ] || log_file="$REH_WORK/worldserver.log"
+    line="$(grep -a -m1 -oE '\[Ollama Chat\] Config loaded: Enabled = [a-z0-9]+' "$log_file" 2>/dev/null || true)"
+    if [ -z "$line" ]; then
+        check_fail "mod-ollama-chat did not log '[Ollama Chat] Config loaded: Enabled = …' ($(basename "$log_file")): the module did not load"
+    elif [ "$want" = true ]; then
+        check_that "mod-ollama-chat loaded with Enabled = true (the rehearsal turns AI chat on)" \
+            "mod-ollama-chat loaded with '${line#*Config loaded: }', but the rehearsal's settings turn AI chat on" \
+            [ "${line##* }" = true ]
+    else
+        check_ok "mod-ollama-chat loaded (${line#*Config loaded: })"
     fi
 }
 

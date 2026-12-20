@@ -1,11 +1,27 @@
 # expected reason <TAB> expected HTTP status (- = none) <TAB> Server.log line.
 # Reason "-" = not a failure line. Shared by tests/test_ai_chat_status.py and
 # scripts/tests/test_ai_chat_patterns_parity.py; append real lines from a rehearsal here.
+#
+# Real rehearsal facts (2026-12-20, candidate with --pin AC_OLLAMA_CHAT_ENABLE=1, no key
+# and the --internal network): the module logged one LOG_WARN (module.ollamachat) at
+# startup, kept below as a non-failure sample:
+#   [Ollama Chat] OllamaChat.Provider is 'anthropic' and OllamaChat.ApiKey is empty. Hosted services will reject every request; local servers (LM Studio, vLLM) are fine.
+# and no generation failure at all: a rehearsal has no player chat, so no request is sent.
+# The card and Check 28 judge a missing key from the key file (Key file missing / on, key
+# file missing), not from this warning, so the warning stays unclassified.
+#
+# Spend cap: Anthropic answers a reached Console spend limit with HTTP 400 and a message
+# naming the credit balance or the usage limit (sometimes 402); both map, like 429, to
+# "spend limit or rate limit". The message text is only matched, never shown.
 key rejected	401	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 812ms): HTTP 401: invalid x-api-key
 key rejected	403	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 95ms): HTTP 403: Your API key does not have permission to use the specified resource.
 key rejected	401	[Ollama Chat] The provider rejected the credentials (HTTP 401). Check that OllamaChat.ApiKey is a valid key for this provider and that OllamaChat.ApiKeyHeader (if set) is the header it expects.
 key rejected	403	[Ollama Chat] The provider rejected the credentials (HTTP 403). OllamaChat.ApiKey is empty; this provider needs one.
 spend limit or rate limit	429	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 140ms): HTTP 429: Number of request tokens has exceeded your per-minute rate limit
+spend limit or rate limit	402	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 90ms): HTTP 402: Payment Required
+spend limit or rate limit	400	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 85ms): HTTP 400: Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.
+spend limit or rate limit	400	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 88ms): HTTP 400: You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.
+spend limit or rate limit	400	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 88ms): HTTP 400: USAGE LIMIT reached
 Anthropic unavailable	500	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 2210ms): HTTP 500: Internal server error
 Anthropic unavailable	503	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 61ms): HTTP 503
 Anthropic unavailable	529	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 3302ms): HTTP 529: Overloaded
@@ -30,6 +46,8 @@ other	-	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 900ms): std::
 other	-	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 0ms): unknown error
 -	-	[Ollama Chat] Generation ok in 512ms (think=no), 40 chars.
 -	-	[Ollama Chat] Provider returned HTTP 429 (rate limited / busy); waiting 2s and retrying. Further occurrences are logged at debug level only. If this is frequent, lower OllamaChat.MaxConcurrentQueries or the chatter rates.
+-	-	[Ollama Chat] OllamaChat.Provider is 'anthropic' and OllamaChat.ApiKey is empty. Hosted services will reject every request; local servers (LM Studio, vLLM) are fine.
+-	-	[Ollama Chat] Config loaded: Enabled = true, SayDistance = 30, YellDistance = 100
 -	-	WORLD: World Initialized
 -	-	Generation failed (model 'claude-haiku-5-5', 812ms): HTTP 401: invalid x-api-key
 -	-	[Ollama Chat] Generation failed (model 'claude-haiku-5-5'): HTTP 401

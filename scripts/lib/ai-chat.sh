@@ -9,9 +9,11 @@
 # override with ensure-override-blocks.sh (missing lines only).
 #
 # The API key itself is never handled here: it lives only in
-# $STACK_DIR/secrets/ollama-chat.env (dir 700, file 600, written by the owner),
-# which Compose reads for ac-worldserver through the env_file below. Only
-# test/stat ever look at that file.
+# $STACK_DIR/secrets/ollama-chat.env (dir 700, file 600, written by the owner:
+# one line AC_OLLAMA_CHAT_API_KEY=<key>, no quotes, no spaces), which Compose
+# reads for ac-worldserver through the env_file below. Only test/stat and the
+# line-shape match of ai_chat_key_file_shape_problems (grep -c / grep -n | cut:
+# counts and line numbers, never a line's text) ever look at that file.
 
 # ac-worldserver's env_file entry (written literally; Compose interpolates it).
 # The admin app sets OLLAMA_CHAT_ENV_FILE to its own path of the same file
@@ -59,10 +61,62 @@ compose_version_at_least() {
     [ "$major" -gt "$want_major" ] || { [ "$major" -eq "$want_major" ] && [ "$minor" -ge "$want_minor" ]; }
 }
 
+# The key file's only accepted shape: exactly one line
+# AC_OLLAMA_CHAT_API_KEY=<key> (letters, digits, _ and - only: no quotes, no
+# spaces), plus blank or #-comment lines. Compose parses this env_file for every
+# command of the stack (also when the chat is off), and on a line it cannot
+# parse (an unterminated quote) it fails that command and prints the value in
+# its error; so anything else is refused before it can get that far.
+AI_CHAT_KEY_LINE_RE='^AC_OLLAMA_CHAT_API_KEY=[A-Za-z0-9_-]+$'
+AI_CHAT_KEY_IGNORED_RE='^[[:space:]]*(#.*)?$'
+AI_CHAT_KEY_SHAPE_HINT='one line AC_OLLAMA_CHAT_API_KEY=<key>: no quotes, no spaces'
+
+# ai_chat_key_file_shape_problems FILE — one line per problem with FILE's
+# content shape (unreadable, "line N malformed", no key line, more than one),
+# nothing when it has the accepted shape above. The content is only matched:
+# grep -c counts and grep -n | cut -d: -f1 line numbers; no line's text is ever
+# printed, stored or sourced.
+ai_chat_key_file_shape_problems() {
+    local file="$1" n bad shown=0 line_no
+    if [ ! -r "$file" ] || [ -d "$file" ]; then
+        echo "$file is not readable by $(id -un 2>/dev/null || echo "uid $EUID") (every docker compose command of the stack fails)"
+        return 0
+    fi
+    bad="$(grep -a -c -v -E -e "$AI_CHAT_KEY_LINE_RE" -e "$AI_CHAT_KEY_IGNORED_RE" -- "$file" 2>/dev/null || true)"
+    if [ "${bad:-0}" != 0 ]; then
+        while IFS= read -r line_no; do
+            if [[ $line_no =~ ^[0-9]+$ ]]; then
+                echo "$file line $line_no is malformed (want $AI_CHAT_KEY_SHAPE_HINT)"
+                shown=$((shown + 1))
+            fi
+        done < <(grep -a -n -v -E -e "$AI_CHAT_KEY_LINE_RE" -e "$AI_CHAT_KEY_IGNORED_RE" -- "$file" 2>/dev/null | cut -d: -f1 | head -n 5)
+        # Without cut/head the count alone still names the problem.
+        if [ "$shown" -eq 0 ]; then
+            echo "$file has ${bad} malformed line(s) (want $AI_CHAT_KEY_SHAPE_HINT)"
+        fi
+    fi
+    n="$(grep -a -c -E -e "$AI_CHAT_KEY_LINE_RE" -- "$file" 2>/dev/null || true)"
+    if [ "${n:-0}" = 0 ]; then
+        echo "$file has no AC_OLLAMA_CHAT_API_KEY= line (want $AI_CHAT_KEY_SHAPE_HINT)"
+    elif [ "$n" != 1 ]; then
+        echo "$file has more than one AC_OLLAMA_CHAT_API_KEY= line (want $AI_CHAT_KEY_SHAPE_HINT)"
+    fi
+}
+
+# ai_chat_key_file_unusable STACK_DIR — the problems that break every compose
+# command of the stack when the key file exists (unreadable or malformed);
+# nothing when it is absent (Compose skips an absent optional env_file) or usable.
+ai_chat_key_file_unusable() {
+    local file="$1/$AI_CHAT_KEY_FILE_REL"
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        ai_chat_key_file_shape_problems "$file"
+    fi
+}
+
 # ai_chat_key_file_problems STACK_DIR — one line per problem with the key file
 # and its directory, nothing when it is ready (exists, readable by this user,
-# owned by this user, mode 600, dir mode 700). Uses test/stat only: the file's
-# content is never read.
+# owned by this user, mode 600, dir mode 700, the accepted shape). Uses
+# test/stat and ai_chat_key_file_shape_problems only.
 ai_chat_key_file_problems() {
     local dir="$1/$AI_CHAT_SECRETS_DIR_REL" file="$1/$AI_CHAT_KEY_FILE_REL" uid="$EUID" me mode
     me="$(id -un 2>/dev/null || echo "uid $uid")"
@@ -72,11 +126,13 @@ ai_chat_key_file_problems() {
         echo "$dir has mode $(stat -c %a "$dir" 2>/dev/null || echo unknown) (want 700: chmod 700 $dir)"
     fi
     if [ ! -f "$file" ] || [ -L "$file" ]; then
-        echo "$file is missing (write AC_OLLAMA_CHAT_API_KEY=<key> into it, mode 600)"
+        echo "$file is missing (write $AI_CHAT_KEY_SHAPE_HINT into it, mode 600)"
         return 0
     fi
     if [ ! -r "$file" ]; then
         echo "$file is not readable by $me (Compose, the boot unit and the admin app read it as this user)"
+    else
+        ai_chat_key_file_shape_problems "$file"
     fi
     if [ "$(stat -c %u "$file" 2>/dev/null)" != "$uid" ]; then
         echo "$file is owned by uid $(stat -c %u "$file" 2>/dev/null || echo unknown), not $me (uid $uid)"
@@ -103,4 +159,26 @@ ai_chat_pins_enable() {
         esac
     done
     return 1
+}
+
+# redact_secrets — copy stdin to stdout with the AI chat key, and whatever
+# Compose quotes from an env_file it cannot parse, replaced by [redacted]:
+# an Anthropic key (the pattern is spelled sk-an[t]- so that no key prefix
+# appears in the repository), the tail after "unterminated quoted value", the
+# tail of any "ollama-chat.env: line N:" message, and the value of an
+# AC_OLLAMA_CHAT_API_KEY* assignment. Unbuffered, so long output streams.
+# Used on every docker compose stderr the scripts print (with_redacted_stderr).
+redact_secrets() {
+    sed -u -E \
+        -e 's/sk-an[t]-[A-Za-z0-9_-]+/[redacted]/g' \
+        -e 's/(unterminated quoted value).*/\1 [redacted]/' \
+        -e '/unterminated quoted value \[redacted\]$/!s/(ollama-chat\.env: line [0-9]+: ).*/\1[redacted]/' \
+        -e 's/(AC_OLLAMA_CHAT_API_KEY(_HEADER)?["'"'"']?[[:space:]]*[=:][[:space:]]*)[^<[:space:]].*/\1[redacted]/'
+}
+
+# with_redacted_stderr CMD... — run CMD with its stderr passed through
+# redact_secrets (stdout untouched); returns CMD's exit status, with or
+# without pipefail.
+with_redacted_stderr() {
+    { "$@" 2>&1 1>&3 3>&- | redact_secrets >&2; return "${PIPESTATUS[0]}"; } 3>&1
 }

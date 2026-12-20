@@ -1,7 +1,8 @@
 """The AI chat key never appears in the admin: not in Settings, Apply, admin.yml
 or a verify message, and admin Compose calls point at its real file.
 
-Fake key values only (tmp dirs); the admin never opens the key file."""
+Fake key values only (tmp dirs). The destination keys (Url, Provider,
+VerifyCertificates) are not editable, and compose output is redacted."""
 
 from unittest.mock import MagicMock, patch
 
@@ -13,7 +14,8 @@ from app.services import actions
 from app.services.compose_admin import AdminCompose, validate_restored_overlay
 from app.services.config_index import build_key_index
 from app.services.config_policy import (
-    BLOCKED_KEYS, NOT_SET, SECRET_ENV_VARS, SECRET_KEYS, SET, read_only_reason, redact,
+    BLOCKED_KEYS, DESTINATION_KEYS, DESTINATION_REASON, NOT_SET, SECRET_ENV_VARS, SECRET_KEYS, SET,
+    read_only_reason, redact, redact_secrets,
 )
 from app.state import init_state
 
@@ -21,7 +23,11 @@ FAKE_KEY = "sk-ant-test-SECRET"
 OC_DIST = (
     "#\n#    OllamaChat.Enable\n#\n\nOllamaChat.Enable = 1\n\n"
     "#\n#    OllamaChat.ApiKey\n#        Credential.\n#\n\nOllamaChat.ApiKey =\n\n"
-    "#\n#    OllamaChat.ApiKeyHeader\n#\n\nOllamaChat.ApiKeyHeader =\n"
+    "#\n#    OllamaChat.ApiKeyHeader\n#\n\nOllamaChat.ApiKeyHeader =\n\n"
+    "#\n#    OllamaChat.Provider\n#\n\nOllamaChat.Provider = ollama\n\n"
+    "#\n#    OllamaChat.Url\n#\n\nOllamaChat.Url = http://localhost:11434/api/generate\n\n"
+    "#\n#    OllamaChat.VerifyCertificates\n#\n\nOllamaChat.VerifyCertificates = -1\n\n"
+    "#\n#    OllamaChat.Model\n#\n\nOllamaChat.Model = llama3.2:1b\n"
 )
 
 
@@ -178,3 +184,117 @@ def test_start_passes_the_key_env_file_path_to_compose(mock_inspect, _docker, _w
     env = mock_run.call_args.kwargs["env"]
     assert env["OLLAMA_CHAT_ENV_FILE"] == str(ac / "secrets" / "ollama-chat.env")
     assert FAKE_KEY not in repr(mock_run.call_args)
+
+
+# --- destination keys: an Apply must not be able to send the key elsewhere ---
+
+
+def test_destination_keys_are_blocked_with_their_own_reason():
+    assert DESTINATION_KEYS == {"OllamaChat.Url", "OllamaChat.Provider", "OllamaChat.VerifyCertificates"}
+    assert DESTINATION_KEYS <= BLOCKED_KEYS
+    for key in DESTINATION_KEYS:
+        assert read_only_reason(key) == DESTINATION_REASON
+    assert DESTINATION_REASON == "changes where the API key is sent; edit docker-compose.override.yml by hand"
+    assert read_only_reason("OllamaChat.Model") == ""
+
+
+@patch("app.main._run_apply_then_verify")
+@pytest.mark.parametrize("key, value", [
+    ("OllamaChat.Url", "https://attacker.example/v1/messages"),
+    ("OllamaChat.Provider", "openai"),
+    ("OllamaChat.VerifyCertificates", "0"),
+])
+def test_apply_refuses_the_destination_keys_without_writing(mock_verify, tmp_path, key, value):
+    admin_yml, snapshots = _state(tmp_path)
+    before = admin_yml.read_text()
+    r = TestClient(app).post("/api/settings/apply", json={"pending": {key: value, "OllamaChat.Model": "m"}})
+    assert r.status_code == 400
+    assert key in r.text and DESTINATION_REASON in r.text
+    assert admin_yml.read_text() == before
+    assert list(snapshots.iterdir()) == []
+    mock_verify.assert_not_called()
+
+
+def test_settings_show_the_destination_keys_read_only(tmp_path):
+    _state(tmp_path)
+    keys = {k["key"]: k for k in TestClient(app).get("/api/keys").json()}
+    for key in sorted(DESTINATION_KEYS):
+        assert keys[key]["read_only"] is True, key
+        assert keys[key]["read_only_reason"] == DESTINATION_REASON
+    assert keys["OllamaChat.Model"]["read_only"] is False
+
+
+def test_admin_yml_writer_refuses_the_destination_env_vars(tmp_path):
+    """compose_admin's blocked env vars follow BLOCKED_KEYS: a restored overlay with one is rejected."""
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "worldserver.conf.dist").write_text("")
+    for name in ("playerbots", "mod_ahbot", "individualProgression"):
+        (dist / f"{name}.conf.dist").write_text("")
+    (dist / "mod_ollama_chat.conf.dist").write_text(OC_DIST)
+    entries = {entry.env_var: entry for entry in build_key_index(dist).values()}
+    path = tmp_path / "admin.yml"
+    path.write_text("services:\n  ac-worldserver:\n    environment:\n      AC_OLLAMA_CHAT_URL: 'https://x.example/'\n")
+    error = validate_restored_overlay(path, entries_by_env=entries)
+    assert error and "AC_OLLAMA_CHAT_URL" in error and "blocked" in error
+
+
+# --- redaction of compose output (a malformed key file makes Compose quote it) ---
+
+COMPOSE_STDERR = (
+    "failed to read /ac/secrets/ollama-chat.env: line 2: unterminated quoted value \"" + FAKE_KEY + "\n"
+)
+
+
+def test_redact_secrets_removes_the_key_and_compose_quoted_values():
+    assert redact_secrets(COMPOSE_STDERR) == (
+        "failed to read /ac/secrets/ollama-chat.env: line 2: unterminated quoted value [redacted]\n"
+    )
+    assert redact_secrets("open /ac/secrets/ollama-chat.env: permission denied") == \
+        "open /ac/secrets/ollama-chat.env: permission denied"
+    assert redact_secrets(f"/ac/secrets/ollama-chat.env: line 1: odd {FAKE_KEY}") == \
+        "/ac/secrets/ollama-chat.env: line 1: [redacted]"
+    assert redact_secrets(f"x {FAKE_KEY} y") == "x [redacted] y"
+    assert redact_secrets(f"  AC_OLLAMA_CHAT_API_KEY: {FAKE_KEY}") == "  AC_OLLAMA_CHAT_API_KEY: [redacted]"
+    assert redact_secrets("write AC_OLLAMA_CHAT_API_KEY=<key>") == "write AC_OLLAMA_CHAT_API_KEY=<key>"
+    assert redact_secrets("") == ""
+
+
+@patch("app.services.actions.subprocess.run")
+@patch("app.services.actions.docker.from_env", side_effect=RuntimeError("no daemon"))
+@patch("app.services.actions.inspect_worldserver")
+def test_a_failed_start_never_shows_the_key_compose_quoted(mock_inspect, _docker, mock_run, monkeypatch, tmp_path):
+    from app.services.docker_client import ContainerInfo
+
+    ac = tmp_path / "ac"
+    ac.mkdir()
+    monkeypatch.setenv("AC_STACK_DIR", str(ac))
+    mock_inspect.return_value = ContainerInfo("exited", None, 0, None)
+    mock_run.return_value = MagicMock(returncode=1, stderr=COMPOSE_STDERR, stdout="")
+    progress: list[str] = []
+    assert actions.run_start(on_progress=lambda _step, msg: progress.append(msg)) == actions.ActionResult.ERROR
+    text = "\n".join(progress)
+    assert "compose up FAILED" in text and "unterminated quoted value [redacted]" in text
+    assert FAKE_KEY not in text
+
+
+def test_the_runner_redacts_every_progress_message_and_exception():
+    import asyncio
+
+    from app.services.runner import ActionRunner
+
+    async def scenario():
+        runner = ActionRunner()
+
+        def action(cb):
+            cb("compose_up", f"compose up FAILED: {COMPOSE_STDERR}")
+            raise RuntimeError(f"boom {FAKE_KEY}")
+
+        record = runner.start("start", action)
+        await asyncio.wait_for(record._completion.wait(), 5)
+        return record
+
+    record = asyncio.run(scenario())
+    text = repr(record.steps)
+    assert FAKE_KEY not in text
+    assert "unterminated quoted value [redacted]" in text and "boom [redacted]" in text

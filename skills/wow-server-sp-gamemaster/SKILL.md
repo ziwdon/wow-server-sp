@@ -93,7 +93,7 @@ docker attach ac-worldserver
 | `/opt/stacks/azerothcore/logs/Playerbots.log` | Bot activity (chatty; mostly benign) |
 | `/opt/stacks/azerothcore/configs/modules/mod_ahbot.conf` | AH bot GUIDs (only file edited post-install) |
 | `/opt/stacks/azerothcore/backups/` | Consolidated backup archives (`azerothcore-backup-<label>-<stamp>.tar.gz`) |
-| `/opt/stacks/azerothcore/secrets/ollama-chat.env` | AI chat key (`AC_OLLAMA_CHAT_API_KEY=<key>`, mode 600, dir 700), written by the owner; never in backups. Never print it |
+| `/opt/stacks/azerothcore/secrets/ollama-chat.env` | AI chat key (one line `AC_OLLAMA_CHAT_API_KEY=<key>`, no quotes, no spaces; mode 600, dir 700), written by the owner; never in backups. Never print it |
 | `/opt/stacks/azerothcore-admin/` | Admin app stack root |
 | `~/.azerothcore-install-state` | Install phase checkpoint |
 | `~/.azerothcore-install-config` | Installer prompt answers (deleted on success) |

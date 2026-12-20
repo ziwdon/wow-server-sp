@@ -1209,11 +1209,16 @@ ai_chat_kind() {
     return 1
 }
 
+# STATUS [ERROR_PART] — a 402, a 429 and a 400 whose provider message names a
+# usage limit or the credit balance (Anthropic's spend-cap answers) are all
+# "spend limit or rate limit". The message is only matched, never printed.
 ai_chat_status_reason() {
-    local s="$1"
+    local s="$1" msg="${2:-}"
     if [ "$s" -eq 401 ] || [ "$s" -eq 403 ]; then
         printf '%s' 'key rejected'
-    elif [ "$s" -eq 429 ]; then
+    elif [ "$s" -eq 402 ] || [ "$s" -eq 429 ]; then
+        printf '%s' 'spend limit or rate limit'
+    elif [ "$s" -eq 400 ] && { [[ ${msg,,} == *"usage limit"* ]] || [[ ${msg,,} == *"credit balance"* ]]; }; then
         printf '%s' 'spend limit or rate limit'
     elif [ "$s" -ge 500 ] && [ "$s" -le 599 ]; then
         printf '%s' 'Anthropic unavailable'
@@ -1237,7 +1242,7 @@ ai_chat_classify() {
             if [[ $line =~ $re_gen ]]; then err="${BASH_REMATCH[1]}"; fi
             if [[ $err =~ $re_http ]]; then
                 s=$((10#${BASH_REMATCH[1]}))
-                printf '%s|%s' "$(ai_chat_status_reason "$s")" "$s"
+                printf '%s|%s' "$(ai_chat_status_reason "$s" "$err")" "$s"
             elif [[ $err == "$AI_CHAT_NO_OPENSSL_TEXT"* ]]; then
                 printf '%s|' 'no HTTPS support in this build'
             else
@@ -1369,10 +1374,18 @@ else
             info "AI chat: on, $(ai_chat_failures "$ai_n") this boot, last: ${ai_reason:-other}${ai_status:+ (HTTP ${ai_status})}"
         fi
     fi
-    # The key file's permissions (test/stat only, never read). INFO like the
-    # line above. Compose reads it as this user for every stack command (an
-    # unreadable one fails them all, the boot unit's too), so it must be the
-    # owner's, mode 600, in a mode-700 secrets/ dir.
+    # The key file's permissions (test/stat) and line shape (lib/ai-chat.sh's
+    # ai_chat_key_file_shape_problems: counts and line numbers only, no line of
+    # it is ever printed). INFO like the line above. Compose reads it as this
+    # user for every stack command, so an unreadable or malformed one fails
+    # them all (the boot unit's too) and Compose quotes the value it cannot
+    # parse in its error: it must be the owner's, mode 600, in a mode-700
+    # secrets/ dir, and exactly one line AC_OLLAMA_CHAT_API_KEY=<key>.
+    ai_key_lib="${VERIFY_SCRIPT_DIR}/lib/ai-chat.sh"
+    if [ -f "$ai_key_lib" ]; then
+        # shellcheck disable=SC1090,SC1091
+        source "$ai_key_lib"
+    fi
     ai_key="${STACK_DIR}/secrets/ollama-chat.env"
     ai_dir_mode="$(stat -c %a "${STACK_DIR}/secrets" 2>/dev/null || echo missing)"
     ai_me="$(id -un 2>/dev/null || echo "uid ${EUID}")"
@@ -1384,8 +1397,18 @@ else
         [ "$ai_key_uid" = "$EUID" ] || ai_key_notes+="; owner uid ${ai_key_uid}, not ${ai_me} (uid ${EUID})"
         [ "$ai_key_mode" = 600 ] || ai_key_notes+="; mode ${ai_key_mode} (want 600)"
         [ "$ai_dir_mode" = 700 ] || ai_key_notes+="; secrets/ mode ${ai_dir_mode} (want 700)"
+        if [ -r "$ai_key" ]; then
+            if declare -F ai_chat_key_file_shape_problems >/dev/null; then
+                while IFS= read -r ai_key_problem; do
+                    [ -z "$ai_key_problem" ] || ai_key_notes+="; ${ai_key_problem#"$ai_key" }"
+                done < <(ai_chat_key_file_shape_problems "$ai_key")
+                unset ai_key_problem
+            else
+                ai_key_notes+="; line shape not checked (lib/ai-chat.sh not next to the verifier)"
+            fi
+        fi
         if [ -z "$ai_key_notes" ]; then
-            info "AI chat key file: ok (mode 600, owner ${ai_me}, secrets/ 700)"
+            info "AI chat key file: ok (mode 600, owner ${ai_me}, secrets/ 700, one key line)"
         else
             info "AI chat key file: needs attention: ${ai_key_notes#; }"
         fi

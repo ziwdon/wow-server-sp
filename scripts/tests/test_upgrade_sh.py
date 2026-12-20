@@ -329,6 +329,12 @@ def _stub_docker(bind: Path) -> None:
     Follow-up additions: the rehearsal worldserver's exit code after its stop
     (FAKE_REHEARSAL_WORLD_EXIT, default 0).
 
+    AI chat additions (R12): the rehearsal database counts the mod_ollama_chat_*
+    tables a query names (FAKE_OC_TABLES overrides the count), and the
+    rehearsal worldserver writes the module's config line to its Server.log
+    (Enabled = true when its --env-file sets AC_OLLAMA_CHAT_ENABLE=1, else
+    false; FAKE_OC_LOG replaces the whole log, FAKE_OC_NO_SERVER_LOG writes none).
+
     D5 additions: a `docker exec -i` without a SELECT in its arguments is a SQL
     file fed on stdin (pre-db-import SQL): its stdin is appended to
     $UPGRADE_CALLS.sql under a "== docker ARGS" header, and FAKE_SQL_FAIL makes it
@@ -377,7 +383,9 @@ case "$*" in
       *SELECT*)
         case "$*" in
           *"FROM acore_world.gameobject"*) echo "${FAKE_GUARD_COUNT:-0}" ;;
-          *playerbots_speech*) echo 0 ;; *"column_name='id'"*) echo 1 ;; *) echo 42 ;;
+          *playerbots_speech*) echo 0 ;; *"column_name='id'"*) echo 1 ;;
+          *"'mod_ollama_chat_"*) echo "${FAKE_OC_TABLES:-$(grep -o "'mod_ollama_chat_[a-z0-9_]*'" <<< "$*" | wc -l)}" ;;
+          *) echo 42 ;;
         esac ;;
       *) { echo "== docker $*"; cat; } >> "${UPGRADE_CALLS}.sql"; [ -z "${FAKE_SQL_FAIL:-}" ] || exit 1 ;;
     esac ;;
@@ -395,6 +403,18 @@ case "$*" in
     if grep -qx "$vol" "$copied" 2>/dev/null; then marker="$tree"; else marker="${!marker-$tree}"; fi
     if [ -n "$marker" ]; then echo "MARKER_FILES=${marker% *}"; echo "MARKER_BYTES=${marker#* }"; fi
     echo "TREE_FILES=${tree% *}"; echo "TREE_BYTES=${tree#* }" ;;
+  "run -d "*"--name acup-rehearsal-world "*)
+    envf=""; logs=""; prev=""
+    for a in "$@"; do
+      [ "$prev" = --env-file ] && envf="$a"
+      case "$a" in *:/azerothcore/env/dist/logs) logs="${a%%:*}" ;; esac
+      prev="$a"
+    done
+    enabled=false
+    grep -qx 'AC_OLLAMA_CHAT_ENABLE=1' "$envf" 2>/dev/null && enabled=true
+    if [ -n "$logs" ] && [ -z "${FAKE_OC_NO_SERVER_LOG:-}" ]; then
+      printf '%s\n' "${FAKE_OC_LOG-[Ollama Chat] Config loaded: Enabled = $enabled, SayDistance = 30, YellDistance = 100}" > "$logs/Server.log"
+    fi ;;
   "run -d --name acup-rehearsal-dbimport "*)
     for a in "$@"; do
       case "$a" in *:/azerothcore/env/dist/etc) cp "$FAKE_WORLD_CONF" "${a%%:*}/worldserver.conf" ;; esac
@@ -1204,6 +1224,17 @@ ENV_AC = ("AC_CCACHE=true\nAC_RESTARTER_BINPATH=/azerothcore/env/dist/bin\n"
           "AC_RESTARTER_BINFILE=worldserver\nAC_RESTARTER_WITHGDB=false\n# comment\n")
 
 
+# The staged module's characters SQL, as upstream writes it (both quoting styles).
+OC_HISTORY_SQL = (
+    "CREATE TABLE IF NOT EXISTS mod_ollama_chat_history (\n  id INT NOT NULL\n);\n"
+    "-- CREATE TABLE IF NOT EXISTS against an existing table is a no-op\n"
+)
+OC_PERSONALITY_SQL = (
+    "DROP TABLE IF EXISTS `mod_ollama_chat_personality`;\n"
+    "CREATE TABLE IF NOT EXISTS `mod_ollama_chat_personality` (\n  guid INT\n);\n"
+)
+
+
 def _rehearse_fixture(tmp_path: Path, admin_extra: dict | None = None):
     """A stage plus the staging tree, overlays and stubs a rehearsal reads."""
     tools, stack, bind, previous = _addendum_fixture(tmp_path)
@@ -1220,6 +1251,10 @@ def _rehearse_fixture(tmp_path: Path, admin_extra: dict | None = None):
     for module, (name, text) in dists.items():
         (src / "modules" / module / "conf").mkdir(parents=True)
         (src / "modules" / module / "conf" / f"{name}.conf.dist").write_text(text)
+    oc_sql = src / "modules/mod-ollama-chat/data/sql/characters/base"
+    oc_sql.mkdir(parents=True)
+    (oc_sql / "2025_06_14_chat_history.sql").write_text(OC_HISTORY_SQL)
+    (oc_sql / "2025_05_30_personalities.sql").write_text(OC_PERSONALITY_SQL)
     services = tmp_path / "repo/wow-server-sp-admin/app/services"
     services.mkdir(parents=True)
     shutil.copy(SCRIPTS_DIR.parent / "wow-server-sp-admin/app/services/env_var.py", services / "env_var.py")
@@ -3076,3 +3111,134 @@ def test_preflight_accepts_the_previous_toolings_version_of_a_refreshed_patch(tm
         assert f"[OK]   mod-playerbots: {live} clean at" in r.stdout, r.stdout + r.stderr
     else:
         assert f"[FAIL] mod-playerbots: {live} has local modifications that are not managed patches" in r.stdout
+
+
+# ---------------------------------------------------------------------------
+# AI chat review fixes: a malformed key file, compose redaction, rehearsal R12.
+
+@pytest.mark.parametrize("content", [
+    f'AC_OLLAMA_CHAT_API_KEY="{FAKE_KEY}\n',
+    f"AC_OLLAMA_CHAT_API_KEY={FAKE_KEY} trailing\n",
+    f"AC_OLLAMA_CHAT_API_KEY={FAKE_KEY}\nAC_OLLAMA_CHAT_API_KEY={FAKE_KEY}\n",
+])
+@pytest.mark.parametrize("pins", [(), ("--pin", "AC_OLLAMA_CHAT_ENABLE=1")])
+def test_ai_chat_preflight_fails_on_a_present_but_malformed_key_file_with_or_without_the_pin(
+        tmp_path, content, pins):
+    tools, stack, bind, previous = _fixture(tmp_path)
+    _key_file(stack)
+    (stack / "secrets/ollama-chat.env").write_text(content)
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous, *pins)
+    assert r.returncode == 1
+    fail = ("[FAIL] --pin turns AI chat on, but its key file is not ready:" if pins else
+            f"[FAIL] AI chat key file {stack}/secrets/ollama-chat.env exists but is unusable")
+    assert fail in r.stdout
+    assert "no quotes, no spaces" in r.stdout
+    assert FAKE_KEY not in r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("how", ["directory", "mode 000"])
+def test_ai_chat_preflight_fails_on_an_unreadable_key_file_without_the_pin(tmp_path, how):
+    if how == "mode 000" and os.geteuid() == 0:
+        pytest.skip("root ignores file permissions (the directory case covers it)")
+    tools, stack, bind, previous = _fixture(tmp_path)
+    _key_file(stack, key=how != "directory")
+    if how == "directory":
+        (stack / "secrets/ollama-chat.env").mkdir()
+    else:
+        (stack / "secrets/ollama-chat.env").chmod(0)
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    assert r.returncode == 1
+    assert "exists but is unusable" in r.stdout and "is not readable by" in r.stdout
+
+
+def test_ai_chat_preflight_without_the_pin_accepts_a_usable_or_absent_key_file(tmp_path):
+    tools, stack, bind, previous = _fixture(tmp_path)
+    _key_file(stack, file_mode=0o644)  # loose mode alone does not break Compose
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "AI chat key file" not in r.stdout
+
+
+def test_upgrade_compose_wrapper_redacts_what_compose_quotes(tmp_path):
+    tools, stack, bind, _ = _addendum_fixture(tmp_path)
+    text = (tools / "upgrade-azerothcore.sh").read_text()
+    assert 'compose() { (cd "$STACK_DIR" && with_redacted_stderr docker compose "$@"); }' in text
+    # Run the real compose() with a docker stub that fails as Compose does on a malformed key file.
+    _executable(bind / "docker", f"""#!/bin/bash
+echo 'failed to read {stack}/secrets/ollama-chat.env: line 1: unterminated quoted value "{FAKE_KEY}' >&2
+exit 1
+""")
+    lib = tools / "lib" / "ai-chat.sh"
+    body = text[text.index("compose() {"):text.index("\n", text.index("compose() {"))]
+    r = subprocess.run(["/bin/bash", "-c", f'set -euo pipefail; source "{lib}"; STACK_DIR="{stack}"; {body}; '
+                        'compose up -d ac-worldserver || echo "rc=$?"'],
+                       capture_output=True, text=True, env={"PATH": str(bind)}, timeout=30)
+    assert r.stdout == "rc=1\n"
+    assert r.stderr == f"failed to read {stack}/secrets/ollama-chat.env: line 1: unterminated quoted value [redacted]\n"
+
+
+def _oc_check_lines(result) -> list[str]:
+    return [line for line in result.stdout.splitlines() if "mod-ollama-chat" in line and ("[OK]" in line or "[FAIL]" in line)]
+
+
+def test_rehearsal_checks_the_modules_tables_and_its_config_line(tmp_path):
+    tools, stack, bind, archive, env = _rehearse_fixture(tmp_path)
+    r = _run(tmp_path, tools, stack, bind, "rehearse", "--archive", str(archive), **env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _oc_check_lines(r) == [
+        "  [OK]   mod-ollama-chat tables created in acore_characters (2/2)",
+        "  [OK]   mod-ollama-chat loaded (Enabled = false)",
+    ]
+    query = next(line for line in _calls(tmp_path).splitlines() if "information_schema.tables" in line
+                 and "mod_ollama_chat" in line)
+    assert "table_schema='acore_characters'" in query
+    assert "table_name IN ('mod_ollama_chat_history','mod_ollama_chat_personality')" in query
+    assert "acup-rehearsal-db" in query
+
+
+@pytest.mark.parametrize("extra, shown", [
+    ({"FAKE_OC_TABLES": "1"}, "[FAIL] mod-ollama-chat tables missing in acore_characters: 1 of 2 "
+                              "(mod_ollama_chat_history mod_ollama_chat_personality )"),
+    ({"FAKE_OC_LOG": "WORLD: World Initialized"},
+     "[FAIL] mod-ollama-chat did not log '[Ollama Chat] Config loaded: Enabled = …' (Server.log): the module did not load"),
+    ({"FAKE_OC_NO_SERVER_LOG": "1"},
+     "[FAIL] mod-ollama-chat did not log '[Ollama Chat] Config loaded: Enabled = …' (worldserver.log): "
+     "the module did not load"),
+])
+def test_rehearsal_fails_when_the_module_did_not_set_up(tmp_path, extra, shown):
+    tools, stack, bind, archive, env = _rehearse_fixture(tmp_path)
+    r = _run(tmp_path, tools, stack, bind, "rehearse", "--archive", str(archive), **env, **extra)
+    assert r.returncode == 1
+    assert shown in r.stdout
+    assert "Rehearsal PASSED" not in r.stdout
+
+
+def test_rehearsal_fails_when_the_staged_module_has_no_characters_sql(tmp_path):
+    tools, stack, bind, archive, env = _rehearse_fixture(tmp_path)
+    shutil.rmtree(tmp_path / "work/staging" / f"src-{_build_id(tools)}" / "modules/mod-ollama-chat/data")
+    r = _run(tmp_path, tools, stack, bind, "rehearse", "--archive", str(archive), **env)
+    assert r.returncode == 1
+    assert "[FAIL] mod-ollama-chat: no CREATE TABLE mod_ollama_chat_* found" in r.stdout
+
+
+@pytest.mark.parametrize("log_enabled, rc, shown", [
+    (None, 0, "[OK]   mod-ollama-chat loaded with Enabled = true (the rehearsal turns AI chat on)"),
+    ("false", 1, "[FAIL] mod-ollama-chat loaded with 'Enabled = false', but the rehearsal's settings turn AI chat on"),
+])
+def test_rehearsal_with_the_enable_pin_requires_enabled_true(tmp_path, log_enabled, rc, shown):
+    tools, stack, bind, archive, env = _rehearse_fixture(tmp_path)
+    compose = json.loads((tmp_path / "compose.json").read_text())
+    compose["services"]["ac-worldserver"]["environment"]["AC_OLLAMA_CHAT_ENABLE"] = "1"
+    (tmp_path / "compose.json").write_text(json.dumps(compose))
+    extra = {} if log_enabled is None else {"FAKE_OC_LOG": f"[Ollama Chat] Config loaded: Enabled = {log_enabled}, Say"}
+    r = _run(tmp_path, tools, stack, bind, "rehearse", "--archive", str(archive),
+             "--pin", "AC_OLLAMA_CHAT_ENABLE=1", **env, **extra)
+    assert r.returncode == rc, r.stdout + r.stderr
+    assert shown in r.stdout
+
+
+def test_rehearsal_skips_the_module_checks_when_mod_ollama_chat_is_not_pinned(tmp_path):
+    script = (SCRIPTS_DIR / "upgrade-azerothcore.sh").read_text()
+    body = script[script.index("rehearsal_checks() {"):]
+    body = body[:body.index("\n}\n")]
+    assert "if has_spec mod-ollama-chat; then\n        rehearsal_ai_chat_checks\n    fi" in body

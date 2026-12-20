@@ -75,7 +75,7 @@ Verify it's working:
 Off after install. To turn it on (each reply is a billed Anthropic API request; expect a few dollars a month for two players):
 
 1. Create an API key in the Anthropic Console and set a monthly spend limit there (e.g. $10).
-2. As your normal user (not `sudo`), write it to `/opt/stacks/azerothcore/secrets/ollama-chat.env` as one line `AC_OLLAMA_CHAT_API_KEY=<key>`, mode 600: `(umask 077 && nano /opt/stacks/azerothcore/secrets/ollama-chat.env)`. The file is never put into a backup archive, so keep your own copy.
+2. As your normal user (not `sudo`), write it to `/opt/stacks/azerothcore/secrets/ollama-chat.env` as one line `AC_OLLAMA_CHAT_API_KEY=<key>` (one line, no quotes, no spaces: anything else makes every `docker compose` command of the stack fail), mode 600: `(umask 077 && nano /opt/stacks/azerothcore/secrets/ollama-chat.env)`. The file is never put into a backup archive, so keep your own copy.
 3. Optional: `./scripts/ai-chat-smoke-test.sh` sends about 10 billed test requests (well under $0.10) to check the key and model.
 4. In the admin's **Settings**, set `OllamaChat.Enable` to `1` and Apply.
 

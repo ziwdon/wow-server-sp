@@ -75,7 +75,7 @@ esac
     _executable(bind / "crontab", "#!/bin/sh\necho '0 3 * * * /opt/stacks/azerothcore/backup.sh'\n")
     _executable(bind / "ss", f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(ss_output)}\n")
     _executable(bind / "systemctl", "#!/bin/sh\nexit 0\n")
-    for command in ("awk", "date", "find", "grep", "gzip", "head", "ls", "paste", "python3", "sed", "sort", "stat", "tail", "tar", "tr", "wc"):
+    for command in ("awk", "cut", "date", "find", "grep", "gzip", "head", "ls", "paste", "python3", "sed", "sort", "stat", "tail", "tar", "tr", "wc"):
         target = shutil.which(command)
         assert target, f"test prerequisite missing: {command}"
         if not (bind / command).exists():
@@ -746,3 +746,35 @@ def test_key_file_absent_reports_only_a_loose_secrets_dir(tmp_path):
     (stack / "secrets").chmod(0o755)
     r = _run(stack, _stubs(tmp_path), FAKE_WS_ENV=AI_ENV_ON)
     assert _key_lines(r) == ["[INFO] AI chat key file: absent; secrets/ mode 755 (want 700)"]
+
+
+@pytest.mark.parametrize("content, note", [
+    (f'AC_OLLAMA_CHAT_API_KEY="{AI_SECRET}\n', "line 1 is malformed (want one line AC_OLLAMA_CHAT_API_KEY=<key>: "
+                                               "no quotes, no spaces)"),
+    (f"AC_OLLAMA_CHAT_API_KEY={AI_SECRET}\nAC_OLLAMA_CHAT_API_KEY={AI_SECRET}\n",
+     "has more than one AC_OLLAMA_CHAT_API_KEY= line"),
+])
+def test_a_malformed_key_file_needs_attention_but_never_fails_and_is_never_printed(tmp_path, content, note):
+    good = _ai_stack(tmp_path / "good")
+    (good / "secrets").chmod(0o700)
+    (good / "secrets" / "ollama-chat.env").chmod(0o600)
+    control = _run(good, _stubs(tmp_path / "good"), FAKE_WS_ENV=AI_ENV_ON)
+    stack = _ai_stack(tmp_path / "bad")
+    (stack / "secrets").chmod(0o700)
+    (stack / "secrets" / "ollama-chat.env").write_text(content)
+    (stack / "secrets" / "ollama-chat.env").chmod(0o600)
+    r = _run(stack, _stubs(tmp_path / "bad"), FAKE_WS_ENV=AI_ENV_ON)
+    lines = _key_lines(r)
+    assert len(lines) == 1 and lines[0].startswith("[INFO] AI chat key file: needs attention: ") and note in lines[0], lines
+    assert r.stdout.count("[FAIL]") == control.stdout.count("[FAIL]")
+    assert r.returncode == control.returncode
+    assert AI_SECRET not in r.stdout + r.stderr
+
+
+def test_a_spend_cap_400_is_reported_as_spend_limit(tmp_path):
+    line = ("[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 85ms): HTTP 400: Your credit balance "
+            "is too low to access the Anthropic API.")
+    stack = _ai_stack(tmp_path, log_lines=(line,))
+    r = _run(stack, _stubs(tmp_path), FAKE_WS_ENV=AI_ENV_ON)
+    assert _ai_lines(r) == ["[INFO] AI chat: on, 1 failure this boot, last: spend limit or rate limit (HTTP 400)"]
+    assert "credit balance" not in r.stdout

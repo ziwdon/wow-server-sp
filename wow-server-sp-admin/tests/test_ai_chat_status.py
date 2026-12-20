@@ -99,6 +99,7 @@ def test_every_sample_line_classifies_to_its_reason(reason, status, line):
         (500, "Anthropic unavailable"),
         (529, "Anthropic unavailable"),
         (599, "Anthropic unavailable"),
+        (402, "spend limit or rate limit"),
         (400, "request rejected"),
         (413, "request rejected"),
         (499, "request rejected"),
@@ -416,7 +417,12 @@ class FakeDocker:
         self.containers = FakeContainers(result)
 
 
-def _attrs(env, status="running", started="2026-12-20T09:00:00.000000000Z"):
+# Long before any test writes its Server.log: the scanner accepts a log only when its
+# mtime is after StartedAt (a fresh boot has not truncated the old session's file yet).
+STARTED = "2020-01-01T09:00:00.000000000Z"
+
+
+def _attrs(env, status="running", started=STARTED):
     return {
         "State": {"Status": status, "StartedAt": started},
         "Config": {"Env": env},
@@ -453,9 +459,10 @@ def test_collect_inputs_reads_only_the_enable_variable(tmp_path, caplog):
     assert inputs == {
         "installed": True,
         "running": True,
-        "started_at": "2026-12-20T09:00:00.000000000Z",
+        "started_at": STARTED,
         "enabled": True,
         "key_present": True,
+        "key_state": "ok",
     }
     assert SECRET not in repr(inputs)
     assert SECRET not in caplog.text
@@ -492,20 +499,105 @@ def test_collect_inputs_container_states(tmp_path, caplog):
     assert acs.collect_inputs(None, root)["running"] is None
 
 
-def test_collect_inputs_never_opens_the_key_file(tmp_path, monkeypatch):
+def test_collect_inputs_only_scans_the_key_file_in_binary_and_keeps_nothing(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
     root = _ac_root(tmp_path, conf="OllamaChat.Enable = 1\n")
-    opened: list[str] = []
+    opened: list[tuple[str, str]] = []
     real_open = builtins.open
 
     def spy(file, *args, **kwargs):
-        opened.append(str(file))
+        opened.append((str(file), args[0] if args else kwargs.get("mode", "r")))
         return real_open(file, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "open", spy)
     monkeypatch.setattr(io, "open", spy)
     inputs = acs.collect_inputs(FakeDocker(FakeContainer(_attrs([f"AC_OLLAMA_CHAT_API_KEY={SECRET}"]))), root)
-    assert inputs["key_present"] is True
-    assert not any(path.endswith("ollama-chat.env") for path in opened)
+    assert (inputs["key_present"], inputs["key_state"]) == (True, "ok")
+    assert [mode for path, mode in opened if path.endswith("ollama-chat.env")] == ["rb"]
+    assert SECRET not in repr(inputs) + caplog.text
+
+
+@pytest.mark.parametrize("content, state", [
+    (f"AC_OLLAMA_CHAT_API_KEY={SECRET}\n", "ok"),
+    (f"# my key\n\nAC_OLLAMA_CHAT_API_KEY={SECRET}\n  \n", "ok"),
+    (f"AC_OLLAMA_CHAT_API_KEY={SECRET}", "ok"),
+    (f'AC_OLLAMA_CHAT_API_KEY="{SECRET}\n', "unusable"),
+    (f"AC_OLLAMA_CHAT_API_KEY='{SECRET}'\n", "unusable"),
+    (f"AC_OLLAMA_CHAT_API_KEY={SECRET} x\n", "unusable"),
+    (f"AC_OLLAMA_CHAT_API_KEY={SECRET}\r\n", "unusable"),
+    (f"AC_OLLAMA_CHAT_API_KEY={SECRET}\nAC_OLLAMA_CHAT_API_KEY={SECRET}\n", "unusable"),
+    (f"AC_OLLAMA_CHAT_API_KEY={SECRET}\nOTHER=1\n", "unusable"),
+    ("", "unusable"),
+    ("# nothing yet\n", "unusable"),
+    (None, "missing"),
+])
+def test_key_file_state_is_a_line_shape_scan(tmp_path, content, state):
+    path = tmp_path / "ollama-chat.env"
+    if content is not None:
+        path.write_text(content)
+    assert acs.key_file_state(path) == state
+
+
+def test_key_file_state_unreadable_or_oversized_is_unusable(tmp_path):
+    path = tmp_path / "ollama-chat.env"
+    path.write_text("AC_OLLAMA_CHAT_API_KEY=" + "a" * (acs.KEY_FILE_MAX_BYTES + 10) + "\n")
+    assert acs.key_file_state(path) == "unusable"
+    (tmp_path / "dir.env").mkdir()
+    assert acs.key_file_state(tmp_path / "dir.env") == "unusable"
+    if os.geteuid() != 0:
+        path.write_text(f"AC_OLLAMA_CHAT_API_KEY={SECRET}\n")
+        path.chmod(0)
+        assert acs.key_file_state(path) == "unusable"
+
+
+def test_an_unusable_key_file_wins_over_every_state_but_not_installed(tmp_path):
+    scanner = acs.AiChatScanner(tmp_path / "Server.log", now=Clock())
+    for kw in ({}, {"running": False}, {"running": None}, {"enabled": False}, {"key_present": True}):
+        assert on(scanner, key_unusable=True, **kw).state == "key_unusable", kw
+    assert on(scanner, key_unusable=True, installed=False).state == "not_installed"
+    view = acs.card_view(on(scanner, key_unusable=True))
+    assert view["tone"] == "red"
+    assert view["value"] == "Key file unusable — fix it (one line, no quotes, no spaces)"
+    assert "AC_OLLAMA_CHAT_API_KEY=<key>" in view["hint"]
+
+
+# --- the previous boot's Server.log is not counted after a restart ---
+
+
+def test_started_epoch_parses_dockers_timestamps():
+    assert acs.started_epoch("2026-12-20T09:00:00.500000000Z") == pytest.approx(
+        datetime(2026, 12, 20, 9, tzinfo=timezone.utc).timestamp() + 0.5)
+    assert acs.started_epoch("2026-12-20T09:00:00Z") == datetime(2026, 12, 20, 9, tzinfo=timezone.utc).timestamp()
+    for value in ("0001-01-01T00:00:00Z", "boot", "", None):
+        assert acs.started_epoch(value) is None
+
+
+def test_after_a_restart_the_old_sessions_log_is_not_counted_until_this_boot_writes_it(tmp_path):
+    log_file = tmp_path / "Server.log"
+    write(log_file, GEN_401, GEN_401)
+    first = datetime(2026, 12, 20, 8, tzinfo=timezone.utc)
+    os.utime(log_file, (first.timestamp() + 60, first.timestamp() + 60))
+    scanner = acs.AiChatScanner(log_file, now=Clock())
+    scanner.tick(first.isoformat().replace("+00:00", "Z"))
+    assert on(scanner).count == 2
+    # The world server restarted; Server.log still holds the old session (mtime before the start).
+    second = first + timedelta(hours=1)
+    os.utime(log_file, (second.timestamp() - 1, second.timestamp() - 1))
+    started = second.isoformat().replace("+00:00", "Z")
+    scanner.tick(started)
+    status = on(scanner)
+    assert (status.state, status.count) == ("unknown", 0)
+    assert status.detail == "Server.log not yet written by this world-server boot"
+    # Same second is not "after" either.
+    os.utime(log_file, (second.timestamp(), second.timestamp()))
+    scanner.tick(started)
+    assert on(scanner).state == "unknown"
+    # The new boot truncates and writes it: only its own lines count.
+    write(log_file, FILLER, GEN_529)
+    os.utime(log_file, (second.timestamp() + 5, second.timestamp() + 5))
+    scanner.tick(started)
+    status = on(scanner)
+    assert (status.count, status.last_reason) == (1, "Anthropic unavailable")
 
 
 # --- card copy ---
@@ -567,6 +659,7 @@ def _planted_log(root: Path) -> None:
         ("not_running", "World server not running"),
         ("off", "Off"),
         ("key_missing", "Key file missing"),
+        ("key_unusable", "Key file unusable — fix it (one line, no quotes, no spaces)"),
         ("ok", "Working — no failures since the server started"),
         ("amber", "2 failures since the server started, last 10:00 UTC (spend limit or rate limit, HTTP 429)"),
         ("red", "Failing — 2 failures, last 10:00 UTC (network error)"),
@@ -590,6 +683,8 @@ def test_card_route_states_never_show_the_key_or_a_provider_message(tmp_path, ca
         write(root / "logs" / "Server.log", FILLER, GEN_429.replace("rate limited", PROVIDER_MESSAGE), GEN_429)
     elif case == "unknown":
         (root / "logs" / "Server.log").unlink()
+    elif case == "key_unusable":
+        (root / "secrets" / "ollama-chat.env").write_text(f'AC_OLLAMA_CHAT_API_KEY="{SECRET}\n')
     docker_result = FakeContainer(_attrs(env, status=status))
     monitor = _install_monitor(root, docker_result, clock)
     if case == "amber":

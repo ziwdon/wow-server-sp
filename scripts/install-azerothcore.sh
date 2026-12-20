@@ -1893,7 +1893,7 @@ if [ "$FORCE_FRESH" = true ]; then
     if [ -d "$STACK_DIR" ]; then
         # Try to stop containers gracefully first
         if [ -f "${STACK_DIR}/docker-compose.yml" ] || [ -f "${STACK_DIR}/docker-compose.override.yml" ]; then
-            if ! (cd "$STACK_DIR" && docker compose down); then
+            if ! (cd "$STACK_DIR" && with_redacted_stderr docker compose down); then
                 echo "ERROR: Could not stop the existing stack. Preserving $STACK_DIR and install state." >&2
                 echo "Fix Docker, then re-run --force-fresh." >&2
                 clean_exit 1
@@ -3264,7 +3264,7 @@ if should_run_phase "2.6"; then
 
     COMPOSE_EFFECTIVE="$(mktemp /tmp/ac-compose-effective.XXXXXX.yml)"
     chmod 600 "$COMPOSE_EFFECTIVE"
-    docker compose config > "$COMPOSE_EFFECTIVE"
+    with_redacted_stderr docker compose config > "$COMPOSE_EFFECTIVE"
 
     fail=0
 
@@ -3436,7 +3436,7 @@ if should_run_phase "3"; then
     cd "$STACK_DIR"
 
     echo "Starting build at $(date -u +%Y-%m-%dT%H:%M:%SZ)..."
-    if ! docker compose build 2>&1 | tee /tmp/ac-build.log; then
+    if ! with_redacted_stderr docker compose build 2>&1 | tee /tmp/ac-build.log; then
         echo ""
         echo "════════════════════════════════════════════════════════════════"
         echo "Build FAILED. Last 80 lines of /tmp/ac-build.log:"
@@ -3597,7 +3597,7 @@ if should_run_phase "4"; then
     # Stop dependent services first, then recreate ac-database so custom.cnf
     # changes are guaranteed to be loaded even when resuming after a failed run.
     docker compose stop ac-worldserver ac-authserver ac-db-import ac-client-data-init 2>/dev/null || true
-    docker compose up -d --force-recreate ac-database
+    with_redacted_stderr docker compose up -d --force-recreate ac-database
 
     echo "Waiting for ac-database to become healthy..."
     TIMEOUT_SECS=300
@@ -3605,7 +3605,7 @@ if should_run_phase "4"; then
     until docker inspect --format='{{json .State.Health.Status}}' ac-database 2>/dev/null | grep -q '"healthy"'; do
         if (( $(date +%s) - START > TIMEOUT_SECS )); then
             echo "ERROR: ac-database did not become healthy within ${TIMEOUT_SECS}s."
-            docker compose ps ac-database
+            with_redacted_stderr docker compose ps ac-database
             docker logs --tail 100 ac-database
             exit 1
         fi
@@ -3634,7 +3634,7 @@ if should_run_phase "4"; then
     if [ "${#SCALE_ARGS[@]}" -gt 0 ]; then
         echo "Scaling unwanted services to 0: ${SCALE_ARGS[*]}"
     fi
-    docker compose up -d "${SCALE_ARGS[@]}"
+    with_redacted_stderr docker compose up -d "${SCALE_ARGS[@]}"
 
     # Wait for short-lived init containers with timeout. We deliberately avoid
     # `docker wait` here: it blocks indefinitely if the container is wedged
@@ -3658,7 +3658,7 @@ if should_run_phase "4"; then
     # earlier failed run left worldserver exited before db-import completed.
     echo "Restarting ac-worldserver after DB/client-data initialization..."
     WORLD_RESTART_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    docker compose restart ac-worldserver
+    with_redacted_stderr docker compose restart ac-worldserver
     wait_for_running_container ac-worldserver 180 "worldserver"
     wait_for_playerbots_schema 300 || VERIFY4_FAIL=1
     # Give the module updater a short grace period to flush final startup log lines
@@ -3666,7 +3666,7 @@ if should_run_phase "4"; then
     sleep 10
 
     # Status overview
-    docker compose ps
+    with_redacted_stderr docker compose ps
     docker logs --since "$WORLD_RESTART_TS" --tail 250 ac-worldserver
 
     # VERIFY Phase 4
@@ -3919,7 +3919,7 @@ if should_run_phase "5"; then
         -uroot -p"${DOCKER_DB_ROOT_PASSWORD}" acore_auth \
         -e "SELECT id, name, address, localAddress, localSubnetMask, port FROM realmlist;"
 
-    docker compose restart ac-authserver
+    with_redacted_stderr docker compose restart ac-authserver
     sleep 3
     docker logs --tail 80 ac-authserver
 
@@ -4131,7 +4131,7 @@ if should_run_phase "6.1.5"; then
     source .env
 
     RESTART_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    docker compose restart ac-worldserver
+    with_redacted_stderr docker compose restart ac-worldserver
 
     echo "Waiting 15s for worldserver to come back..."
     sleep 15
@@ -4354,11 +4354,23 @@ echo ""
 echo "AI bot chat:     installed but OFF. To turn it on (Anthropic API, billed):"
 echo "                  1. Create a key in the Anthropic Console and set a monthly spend limit there."
 echo "                  2. Write it to ${STACK_DIR}/secrets/ollama-chat.env as one line"
-echo "                     AC_OLLAMA_CHAT_API_KEY=<your key>, readable only by you:"
+echo "                     AC_OLLAMA_CHAT_API_KEY=<your key> (one line, no quotes, no spaces),"
+echo "                     readable only by you:"
 echo "                     (umask 077 && nano ${STACK_DIR}/secrets/ollama-chat.env); chmod 600 it."
+echo "                     Docker Compose reads it for every command of the stack: a quote or"
+echo "                     other malformed line makes every docker compose command fail."
 echo "                     It is never put into a backup archive: keep your own copy."
 echo "                  3. In the admin app's Settings set OllamaChat.Enable = 1 and Apply"
 echo "                     (recreates the world server, which then reads the key file)."
+# A key file that is already there is checked for its shape only (no line of
+# it is printed): Compose would otherwise fail every command and quote it.
+ai_key_problems="$(ai_chat_key_file_unusable "$STACK_DIR")"
+if [ -n "$ai_key_problems" ]; then
+    echo "  WARNING: ${STACK_DIR}/secrets/ollama-chat.env is unusable; every docker compose"
+    echo "           command of the stack fails until it is fixed:"
+    while IFS= read -r ai_key_problem; do echo "           - ${ai_key_problem}"; done <<< "$ai_key_problems"
+fi
+unset ai_key_problems ai_key_problem
 echo ""
 echo "Verify with:     ./verify-azerothcore.sh"
 echo ""

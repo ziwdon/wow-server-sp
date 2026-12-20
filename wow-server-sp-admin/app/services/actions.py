@@ -27,7 +27,7 @@ import docker.errors
 
 from app.services.backups import resolve_backup_archive
 from app.services.console import WorldserverConsole
-from app.services.config_policy import AI_CHAT_KEY_FILE, redact
+from app.services.config_policy import AI_CHAT_KEY_FILE, redact, redact_secrets
 from app.services.docker_client import WORLDSERVER, inspect_worldserver
 from app.services.env_var import config_key_to_ac_env_var
 from app.state import db_credentials
@@ -956,7 +956,8 @@ def _ac_compose_base_args(ac_container_path: Path) -> tuple[list[str], dict[str,
     # container. Compose reads env_file on the client side (here) and passes the
     # values to the daemon, so /ac/... is the right path for both. The AI chat
     # key (override.yml: `${OLLAMA_CHAT_ENV_FILE:-./secrets/ollama-chat.env}`,
-    # required: false) is read only by Compose; this code never opens it.
+    # required: false) is read only by Compose; this code never opens it, and
+    # Compose's stderr is redacted before it is shown (redact_secrets).
     extra_env = {
         "DOCKER_AC_ENV_FILE": str(ac_container_path / "conf/dist/env.ac"),
         "OLLAMA_CHAT_ENV_FILE": str(ac_container_path / AI_CHAT_KEY_FILE),
@@ -1024,7 +1025,9 @@ def run_start(*, on_progress: ProgressCb) -> ActionResult:
         on_progress("compose_up", "docker compose up timed out")
         return ActionResult.TIMEOUT
     if result.returncode != 0:
-        on_progress("compose_up", f"compose up FAILED: {result.stderr}")
+        # Compose quotes an env_file value it cannot parse (the AI chat key file)
+        # in its error: never pass its stderr on unredacted.
+        on_progress("compose_up", f"compose up FAILED: {redact_secrets(result.stderr)}")
         return ActionResult.ERROR
 
     on_progress("wait_init", "waiting for World initialized line")
