@@ -51,18 +51,18 @@ State is saved in `~/.azerothcore-install-state`. Each phase can be resumed indi
 | `0.0` | Pre-flight checks |
 | `0.1` | OS version check (Ubuntu 22.04 recommended; 24.04 requires user confirmation) |
 | `0.2` | System packages (apt) |
-| `0.3` | Docker Engine install + verify |
+| `0.3` | Docker Engine install + verify (needs Docker Compose **2.24 or newer**, for the optional AI chat `env_file`; an older one stops the install with the upgrade command) |
 | `0.4` | Tailscale install + authentication (**Manual pause 1**: Tailscale auth inline here) |
 | `0.5` | Directory structure |
-| `1` | Clone AzerothCore (mod-playerbots fork) + mod-playerbots + mod-ah-bot-plus + mod-individual-progression, **pin each checkout** to `scripts/upstream-versions.env`, then apply `scripts/patches/` (`apply-local-patches.sh`) |
+| `1` | Clone five repos — AzerothCore (mod-playerbots fork) + mod-playerbots + mod-ah-bot-plus + mod-individual-progression + mod-ollama-chat — **pin each checkout** to `scripts/upstream-versions.env`, then apply `scripts/patches/` (`apply-local-patches.sh`) |
 | `2.1` | Create `.env` |
 | `2.2` | Create data directories |
 | `2.3` | Clean Playerbots custom SQL duplicates |
 | `2.4` | MySQL tuning config |
-| `2.5` | Create `docker-compose.override.yml` (all AC_* env vars) |
+| `2.5` | Create `docker-compose.override.yml` (all AC_* env vars, incl. the AI chat block with `AC_OLLAMA_CHAT_ENABLE: "0"` and the optional `env_file` for the key) and the empty `secrets/` dir (mode 700) |
 | `2.6` | Compose validation |
 | `3` | Docker compose build (compiles AzerothCore from source — takes a long time) |
-| `3.1` | Install module conf templates |
+| `3.1` | Install module conf templates (`mod_ahbot`, `individualProgression`, `mod_ollama_chat`; `playerbots` too) |
 | `4` | First run + DB init + client data download |
 | `pause-2` | **Manual pause 2**: Account creation (GM + AHBOT) via `docker attach ac-worldserver` |
 | `5` | Networking — Tailscale realmlist (+ `localAddress`/`localSubnetMask` for the optional LAN IP) |
@@ -108,8 +108,16 @@ Then re-run the installer to continue past this pause.
 | `/opt/stacks/azerothcore/docker-compose.admin.yml` | Empty placeholder, populated by admin UI |
 | `/opt/stacks/azerothcore/configs/modules/mod_ahbot.conf` | Only file edited post-install (GUIDs) |
 | `/opt/stacks/azerothcore/configs/mysql/custom.cnf` | MySQL tuning (`innodb_buffer_pool_size` etc.) |
+| `/opt/stacks/azerothcore/secrets/` | Created empty (mode 700). The owner later writes `ollama-chat.env` (the AI chat key, mode 600) here; never in backups |
 | `~/.azerothcore-install-config` | Persisted prompt answers (shredded on success) |
 | `~/.azerothcore-install-state` | Current phase checkpoint |
+
+## After the Install: AI Bot Chat (optional)
+
+The install ends by printing the owner steps; AI chat stays **off** until they are done (full guide: `ref-ai-chat.md`):
+1. Create a key in the Anthropic Console and set a monthly spend limit there ($10).
+2. Write it, as your normal user (not `sudo`), to `/opt/stacks/azerothcore/secrets/ollama-chat.env` as one line `AC_OLLAMA_CHAT_API_KEY=<key>`: `(umask 077 && nano /opt/stacks/azerothcore/secrets/ollama-chat.env)`, then `chmod 600` it. Keep your own copy; it is never in a backup archive.
+3. Admin app → Settings → `OllamaChat.Enable = 1` → Apply (recreates the world server, which then reads the key file).
 
 ## Configuration Captured at Install Time
 
@@ -131,7 +139,7 @@ Interactive installs must acknowledge each warning. Noninteractive installs fail
 
 ## Adopting an Existing Install
 
-`--adopt` verifies existing stack state before marking phases complete. It does NOT blindly mark state as done. If verification fails it aborts. This is intentional — do not add a `--force-adopt` bypass.
+`--adopt` verifies existing stack state before marking phases complete. It does NOT blindly mark state as done. If verification fails it aborts. This is intentional — do not add a `--force-adopt` bypass. Its Phase 1 check requires all four module checkouts, mod-ollama-chat included. Adopt skips Phases 2.5/2.6, so an adopted install keeps its old override: add the Docker log-cap blocks (and `restart: "no"` on ac-worldserver) by hand, or Check 27 FAILs.
 
 ## Troubleshooting Installation
 
@@ -145,9 +153,11 @@ Interactive installs must acknowledge each warning. Noninteractive installs fail
 
 ## Pinned Upstream Revisions and Upgrades
 
-**Pins.** `scripts/upstream-versions.env` is the only place upstream revisions are recorded: URL, branch and a full 40-character commit SHA for the core (`mod-playerbots/azerothcore-wotlk`, branch `Playerbot`) and for mod-playerbots, mod-ah-bot-plus and mod-individual-progression, plus the client data version (`CLIENT_DATA_VERSION`, currently `v20.0`; ~1.2 GB download in Phase 4). Phase 1 checks every repo out at its pin, the verifier (Checks 24 and 26) compares the live checkouts and client data to it, and `upgrade-azerothcore.sh` is the only thing that changes it.
+**Pins.** `scripts/upstream-versions.env` is the only place upstream revisions are recorded: URL, branch and a full 40-character commit SHA for the core (`mod-playerbots/azerothcore-wotlk`, branch `Playerbot`) and for mod-playerbots, mod-ah-bot-plus, mod-individual-progression and mod-ollama-chat (`DustinHendrickson/mod-ollama-chat`, branch `main`), plus the client data version (`CLIENT_DATA_VERSION`, currently `v20.0`; ~1.2 GB download in Phase 4). Phase 1 checks every repo out at its pin, the verifier (Checks 24 and 26) compares the live checkouts and client data to it, and `upgrade-azerothcore.sh` is the only thing that changes it.
 
-**Local patches.** `scripts/patches/<module>/*.patch` are applied to `modules/<module>` by `scripts/apply-local-patches.sh SOURCE_ROOT [--check|--reverse]` (idempotent). Current patch: `mod-playerbots/0001-mark-only-logging-out-character-offline.patch` — without it, any logout marks *every* character on the account offline, so dismissing one alt-bot flags the human player offline for up to 15 minutes, which breaks the admin's presence tracker, Players page and online counts. If a new upstream revision breaks the patch the script says "refresh the patch for this upstream revision"; fix the patch, do not skip it.
+**Local patches.** `scripts/patches/<module>/*.patch` are applied to `modules/<module>` by `scripts/apply-local-patches.sh SOURCE_ROOT [--check|--reverse]` (idempotent). Current patches: `mod-playerbots/0001-mark-only-logging-out-character-offline.patch` — without it, any logout marks *every* character on the account offline, so dismissing one alt-bot flags the human player offline for up to 15 minutes, which breaks the admin's presence tracker, Players page and online counts; and `mod-individual-progression/0001-remove-skettis-orphan-rows-after-core-updates.patch` — adds a `zz_` world SQL file that deletes the Skettis `creature_addon`/`smart_scripts`/`game_event_creature` rows that 2026-11/12 core updates re-insert for creatures the module removed (otherwise 123 `does not exist` lines in `Errors.log` every start, and Check 16 FAILs). If a new upstream revision breaks the patch the script says "refresh the patch for this upstream revision"; fix the patch, do not skip it.
+
+**Fifth repo on an older live stack.** A live server installed before mod-ollama-chat has only four checkouts until the upgrade cutover adds `modules/mod-ollama-chat` (cloned from the staging checkout, no network). In that window Check 24 FAILs `mod-ollama-chat: not installed (run the upgrade cutover)` by design (so the admin redeploy is blocked), backups simply omit the module's revision, and restores treat "absent on both sides" as a match. To turn chat on in the same cutover, pass `--pin AC_OLLAMA_CHAT_ENABLE=1` (preflight then requires the key file: mode 600, owned by you, `secrets/` 700).
 
 **Never re-run the installer from Phase 1 or earlier (`--resume-from`/`--force-from` ≤ 1) on a live server that is not already at the pins.** It moves the checkouts under the running containers, and the worldserver applies mod-playerbots' DB updates from the host-mounted `./modules` checkout — new SQL against the old binary can abort the boot. Resuming from Phase 2 or later is fine.
 
@@ -155,4 +165,4 @@ Interactive installs must acknowledge each warning. Noninteractive installs fail
 
 **Env-var rename.** `scripts/migrate-ac-env.sh` rewrites `AC_AI_PLAYERBOT_*` to `AC_PLAYERBOTS_*` in `docker-compose.override.yml` and `docker-compose.admin.yml` (originals are copied to `--backup-dir` first; `--pin AC_K=V` adds pinned values to the admin overlay; `--dry-run` shows the diff). A fresh install already uses the new names.
 
-**Verifier expectations.** Until the cutover, `verify-azerothcore.sh` is *expected* to FAIL Check 8 (the override lacks the new `AC_PLAYERBOTS_*` names), Check 11's legacy-key test (`AiPlayerbot.*` in `playerbots.conf`), Check 12 (managed names not in the worldserver env), Check 24 (checkouts not at the pins / patch not applied) and Check 26 (client data not `v20.0`) on a server installed before the pins existed, and Check 15 until the new `backup.sh` is deployed. Check 25 only looks at the current boot and passes on a self-consistent old boot. `redeploy-azerothcore-admin.sh` verifies its candidate (via the AC verifier) and rolls back on failure, so admin redeploy is blocked until the cutover; the admin installer is not gated (it just prints a "Verify with:" hint). Check 25 inspects only the current boot's `docker logs` for `Missing property` (stale `.conf` files or unmapped keys) and `built with generator` (mmaps from the wrong client-data generation — these go to `Server.log`/console, **not** `Errors.log`).
+**Verifier expectations.** Until the cutover, `verify-azerothcore.sh` is *expected* to FAIL Check 8 (the override lacks the new `AC_PLAYERBOTS_*` names), Check 11's legacy-key test (`AiPlayerbot.*` in `playerbots.conf`), Check 12 (managed names not in the worldserver env), Check 24 (checkouts not at the pins / patch not applied) and Check 26 (client data not `v20.0`) on a server installed before the pins existed, and Check 15 until the new `backup.sh` is deployed. Check 25 only looks at the current boot and passes on a self-consistent old boot. `redeploy-azerothcore-admin.sh` verifies its candidate (via the AC verifier) and rolls back on failure, so admin redeploy is blocked until the cutover; the admin installer is not gated (it just prints a "Verify with:" hint). Check 25 inspects only the current boot's `Server.log` (falling back to `docker logs` with an INFO when `Server.log` is missing or older than the container start) for `Missing property` (stale `.conf` files or unmapped keys) and `built with generator` (mmaps from the wrong client-data generation — these go to `Server.log`/console, **not** `Errors.log`). Check 27 checks that the running AC containers carry the Docker log cap (`json-file`, 100m × 10); Check 28 is the INFO-only AI chat status line (`ref-ai-chat.md`).

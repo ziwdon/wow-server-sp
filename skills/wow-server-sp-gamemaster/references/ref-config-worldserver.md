@@ -39,8 +39,9 @@ AzerothCore converts config keys to env var names by:
 ### Checking if an env var is loaded
 
 ```bash
-# Verify all managed AC_* vars are present in the running worldserver:
-docker exec ac-worldserver env | grep AC_
+# Verify all managed AC_* vars are present in the running worldserver
+# (the second grep keeps the AI chat key out of the output -- never print it):
+docker exec ac-worldserver env | grep '^AC_' | grep -v '^AC_OLLAMA_CHAT_API_KEY'
 
 # Check a specific key:
 docker exec ac-worldserver env | grep AC_PLAYERBOTS

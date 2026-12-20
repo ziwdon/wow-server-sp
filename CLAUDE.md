@@ -133,7 +133,7 @@ chmod +x scripts/*.sh
 
 **`clean_exit` vs `exit`:** `clean_exit` disarms the `ERR` trap — use it for graceful aborts (e.g. user-must-act-and-rerun) so no error banner prints. Plain `exit` or a failing command prints the banner via `on_error`.
 
-**`skills/wow-server-sp-gamemaster/`** — the Game Master skill. Source lives here; copy to `~/.claude/skills/wow-server-sp-gamemaster/` to install globally. Invoke via the `Skill` tool (auto-triggers on questions about install, GM commands, playerbots, AH bot, individual progression, admin app, troubleshooting). `SKILL.md` routes each topic to one of 15 `references/` files (install phases, client setup, GM commands, worldserver.conf/`AC_*` env vars, playerbot commands + raid strategies, AH bot, progression tiers, admin app, troubleshooting, SQL queries).
+**`skills/wow-server-sp-gamemaster/`** — the Game Master skill. Source lives here; copy to `~/.claude/skills/wow-server-sp-gamemaster/` to install globally. Invoke via the `Skill` tool (auto-triggers on questions about install, GM commands, playerbots, AH bot, individual progression, AI bot chat, admin app, troubleshooting). `SKILL.md` routes each topic to one of 16 `references/` files (install phases, client setup, GM commands, worldserver.conf/`AC_*` env vars, playerbot commands + raid strategies, AH bot, progression tiers, AI bot chat (`ref-ai-chat.md`), admin app, troubleshooting, SQL queries).
 
 ## Install phases
 
