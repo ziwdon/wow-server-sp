@@ -870,3 +870,27 @@ def test_the_monitor_keeps_its_ledger_in_the_admin_data_dir(tmp_path):
     monitor = acs.AiChatMonitor(tmp_path / "ac", data_dir=tmp_path / "data")
     assert monitor.ledger.path == tmp_path / "data" / "ai-chat-usage.json"
     assert monitor.scanner.ledger is monitor.ledger
+
+
+def test_crlf_usage_line_split_across_reads_counts_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(acs, "MAX_READ_BYTES", 20)
+    log = tmp_path / "Server.log"
+    log.write_bytes((FILLER + "\r\n" + USAGE + "\r\n").encode())
+    scanner, led = _usage_scanner(tmp_path, log)
+    for _ in range(20):
+        scanner.tick(STARTED)
+    assert led.view().requests == 1
+    saved = json.loads((tmp_path / "ai-chat-usage.json").read_text())
+    assert saved["cursor"]["offset"] == log.stat().st_size
+
+
+def test_a_new_boot_counts_its_log_even_with_an_old_cursor(tmp_path):
+    log = tmp_path / "Server.log"
+    write(log, FILLER, FILLER, FILLER, USAGE, USAGE)
+    scanner, led = _usage_scanner(tmp_path, log)
+    scanner.tick(STARTED)
+    write(log, USAGE)  # the next boot truncated it
+    later = "2020-01-01T09:30:00.000000000Z"
+    again, led = _usage_scanner(tmp_path, log)  # admin restarted too
+    again.tick(later)
+    assert led.view().requests == 3

@@ -221,3 +221,28 @@ def test_save_without_changes_writes_nothing(tmp_path):
     led.save()
     assert path.stat().st_mtime_ns == 1
     assert first != 1
+
+
+def test_an_unreadable_file_is_never_overwritten(tmp_path, monkeypatch):
+    path = tmp_path / "ai-chat-usage.json"
+    original = '{"version": 1, "months": {"2026-12": {"claude-haiku-5-5": {"requests": 40, "input": 1, "output": 1, "cache_write": 0, "cache_read": 0}}}}'
+    path.write_text(original)
+    real_read_text = Path.read_text
+
+    def denied(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError(13, "Permission denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    led = acu.UsageLedger(path, Clock())
+    led.record(usage(), "boot", 10)
+    led.save()
+    assert path.read_bytes().decode() == original
+    view = led.view()
+    assert (view.requests, view.save_failed) == (1, True)
+
+
+def test_usage_text_inside_another_module_line_does_not_count():
+    assert acu.parse_usage_line("[Ollama Chat] Prompt: say " + LINE) is None
+    assert acu.parse_usage_line("[Ollama Chat] Reply: " + LINE) is None

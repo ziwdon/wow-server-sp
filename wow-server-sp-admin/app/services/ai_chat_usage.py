@@ -45,8 +45,10 @@ TOKEN_FIELDS = ("input", "output", "cache_write", "cache_read")
 
 _MODEL = r"[A-Za-z0-9._:@/-]{1,100}"
 _N = r"([0-9]{1,20})"  # up to uint64 max
+# Anchored: only a line that *starts* with the module's usage text (after an optional log
+# prefix without "["), so usage-looking text inside a debug-logged prompt or reply never counts.
 USAGE_LINE = re.compile(
-    r"\[Ollama Chat\] Usage \(model (" + _MODEL + r")\): input " + _N + r", output " + _N
+    r"^[^\[]*\[Ollama Chat\] Usage \(model (" + _MODEL + r")\): input " + _N + r", output " + _N
     + r", cache write " + _N + r", cache read " + _N + r"\.$"
 )
 _MODEL_KEY = re.compile(_MODEL)
@@ -158,6 +160,7 @@ class UsageLedger:
         self._updated_at: datetime | None = None
         self._dirty = False
         self._save_failed = False
+        self._read_only = False
 
     # -- loading --
 
@@ -170,8 +173,16 @@ class UsageLedger:
         except FileNotFoundError:
             self._start_fresh()
             return
-        except (OSError, ValueError) as exc:
-            log.warning("ai chat usage: %s unreadable (%s); starting a new count", self.path, type(exc).__name__)
+        except OSError as exc:
+            # Unreadable (permissions, I/O error) is not invalid: count in memory only and never
+            # overwrite the file, which may hold the month's totals.
+            log.warning("ai chat usage: cannot read %s (%s); not saving until it is readable",
+                        self.path, type(exc).__name__)
+            self._start_fresh()
+            self._read_only = True
+            return
+        except ValueError:
+            log.warning("ai chat usage: %s is not valid JSON; starting a new count", self.path)
             self._start_fresh()
             return
         try:
@@ -242,6 +253,11 @@ class UsageLedger:
             self._ensure_loaded()
             if not self._dirty:
                 return
+            if self._read_only:
+                if os.path.lexists(self.path):
+                    self._save_failed = True
+                    return
+                self._read_only = False  # gone now: nothing left to overwrite
             data = {
                 "version": VERSION,
                 "counting_since": _iso(self._counting_since),
