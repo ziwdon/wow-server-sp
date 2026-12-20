@@ -912,6 +912,8 @@ preflight_checks() {
             check_fail "core: tracked files in $dir have local modifications"
         elif [ "$label" != core ] && ! module_diff_is_only_managed_patches "$dir"; then
             check_fail "$label: $dir has local modifications that are not managed patches"
+        elif [ "$label" != core ] && ! problem="$(check_patch_created_files "$(basename "$rel")" "$dir")"; then
+            check_fail "$problem"
         else
             check_ok "$label: $dir clean at $(git -C "$dir" rev-parse --short=12 HEAD)"
         fi
@@ -1008,6 +1010,158 @@ reset_patched_staging_modules() {
         run git -C "$target" checkout -q -- .
         run git -C "$target" clean -fdq
     done
+}
+
+# created_paths_in_patch — stdin: one patch; stdout: the paths it creates
+# ("new file mode" under a "diff --git a/P b/P" header, or "rename to"/"copy to"),
+# CR stripped. Covers empty and binary new files, which have no "+++" line.
+created_paths_in_patch() {
+    tr -d '\r' | awk '
+        /^diff --git / { rest = substr($0, 12); p = (rest ~ /^a\//) ? substr(rest, 3, (length(rest) - 5) / 2) : rest; next }
+        /^new file mode / { print p; next }
+        /^(rename|copy) to / { print substr($0, index($0, " to ") + 4) }'
+}
+
+# module_created_paths MODULE — every path a local patch of MODULE creates, in
+# this tooling's patch set or the previous one (the cutover's repo-snapshot,
+# else the --previous-repo-rev commit), sorted, one per line. Fails (instead of
+# printing an empty list) when a patch cannot be read.
+module_created_paths() {
+    local module="$1" patch name old="${STATE_DIR:+$STATE_DIR/repo-snapshot/scripts/patches/$1}" out=""
+    for patch in "$SCRIPT_DIR/patches/$module"/*.patch; do
+        [ -f "$patch" ] || continue
+        out+="$(created_paths_in_patch < "$patch")"$'\n' || return 1
+    done
+    if [ -n "$old" ] && [ -d "$STATE_DIR/repo-snapshot/scripts" ]; then
+        for patch in "$old"/*.patch; do
+            [ -f "$patch" ] || continue
+            out+="$(created_paths_in_patch < "$patch")"$'\n' || return 1
+        done
+    elif [ -n "${PREVIOUS_REPO_REV:-}" ]; then
+        while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            out+="$(patch_text previous "$module" "$name" | created_paths_in_patch)"$'\n' || return 1
+        done < <(patch_names previous "$module")
+    fi
+    printf '%s' "$out" | grep -v '^$' | LC_ALL=C sort -u || true
+}
+
+# patch_path_problem DIR PATH — print why PATH (from a local patch) must not be
+# moved and return 1, else return 0. PATH must be relative with no ".", ".."
+# or empty component and no quote, backslash or glob character; DIR/PATH must
+# not be a symlink or non-regular file, and no existing directory on the way
+# may lead outside DIR.
+patch_path_problem() {
+    local dir="$1" path="$2" probe real_dir
+    case "$path" in ''|/*|*\\*|*'"'*|*'*'*|*'?'*|*'['*) echo "unexpected path in a local patch: $path"; return 1 ;; esac
+    case "/$path/" in */../*|*/./*|*//*) echo "unexpected path in a local patch: $path"; return 1 ;; esac
+    real_dir="$(readlink -f -- "$dir")"
+    probe="$(dirname -- "$dir/$path")"
+    while [ ! -e "$probe" ] && [ "$probe" != "$dir" ]; do probe="$(dirname -- "$probe")"; done
+    case "$(readlink -f -- "$probe")" in
+        "$real_dir"|"$real_dir"/*) ;;
+        *) echo "refusing $dir/$path: a directory on its path leads outside $dir"; return 1 ;;
+    esac
+    if [ -L "$dir/$path" ] || { [ -e "$dir/$path" ] && [ ! -f "$dir/$path" ]; }; then
+        echo "refusing to move $dir/$path: a local patch creates it, but it is not a regular file"
+        return 1
+    fi
+    return 0
+}
+
+# path_is_tracked DIR PATH — 0 when git tracks PATH in DIR (literal pathspec);
+# dies when git cannot answer, so a failure never reads as "untracked".
+path_is_tracked() {
+    local out
+    out="$(GIT_LITERAL_PATHSPECS=1 git -C "$1" ls-files -- "$2")" || die "git cannot list $1/$2"
+    [ -n "$out" ]
+}
+
+# untracked_patch_file DIR PATH — 0 when DIR/PATH exists and git does not
+# track it; dies on any patch_path_problem.
+untracked_patch_file() {
+    local problem
+    problem="$(patch_path_problem "$1" "$2")" || die "$problem"
+    [ -e "$1/$2" ] || return 1
+    ! path_is_tracked "$1" "$2"
+}
+
+# check_patch_created_files MODULE DIR — read-only: print the first problem
+# stash_patch_created_files would die on and return 1. Preflight and the
+# switch_code pre-pass run it, so a refusal comes before anything is switched.
+check_patch_created_files() {
+    local module="$1" dir="$2" paths path problem
+    paths="$(module_created_paths "$module")" || { echo "$module: cannot read its local patches"; return 1; }
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        problem="$(patch_path_problem "$dir" "$path")" || { echo "$module: $problem"; return 1; }
+    done <<< "$paths"
+    return 0
+}
+
+# stash_patch_created_files MODULE DIR — `checkout -- .` keeps untracked
+# files, so a file a local patch created stays behind when switch_code moves
+# the module, and a refreshed version of that patch would find the old file and
+# neither apply nor reverse-apply, with the realm already stopped. Before the
+# switch, set aside every untracked file that the previous tooling's patches
+# (repo-snapshot) or this tooling's patches create. Each original is copied
+# (tmp + rename) to $STATE_DIR/patch-created/MODULE/ on the first pass only:
+# once the .stashed-MODULE marker exists, a resumed pass may find this
+# tooling's version and only removes it. A tracked path is never touched.
+stash_patch_created_files() {
+    local module="$1" dir="$2" paths path marker="$STATE_DIR/patch-created/.stashed-$1" saved
+    paths="$(module_created_paths "$module")" || die "$module: cannot read its local patches"
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        untracked_patch_file "$dir" "$path" || continue
+        saved="$STATE_DIR/patch-created/$module/$path"
+        if [ ! -e "$marker" ] && [ ! -e "$saved" ]; then
+            run mkdir -p "$(dirname "$saved")"
+            run cp -p -- "$dir/$path" "$saved.tmp"
+            run mv -f -- "$saved.tmp" "$saved"
+        fi
+        log "  $module: setting aside $path (created by a local patch)"
+        run rm -f -- "$dir/$path"
+    done <<< "$paths"
+    if [ ! -e "$marker" ]; then
+        run mkdir -p "$STATE_DIR/patch-created"
+        if [ "$DRY_RUN" != true ]; then : > "$marker"; fi
+    fi
+}
+
+# restore_patch_created_files MODULE DIR — rollback's counterpart. Only when
+# stash_patch_created_files finished for MODULE (its marker): remove the
+# untracked files the patches create, then put back the originals it set
+# aside (never over a path the old tree tracks). Without the marker the module
+# was never stashed (a cutover recorded by older tooling, or one that died in
+# switch_code before reaching it), so a file there is the pre-upgrade original
+# and is kept.
+restore_patch_created_files() {
+    local module="$1" dir="$2" paths path saved root="$STATE_DIR/patch-created/$1" problem
+    if [ ! -e "$STATE_DIR/patch-created/.stashed-$module" ]; then
+        log "  $module: no local-patch files were set aside; keeping its untracked files"
+        return 0
+    fi
+    paths="$(module_created_paths "$module")" || die "$module: cannot read its local patches"
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        untracked_patch_file "$dir" "$path" || continue
+        run rm -f -- "$dir/$path"
+    done <<< "$paths"
+    [ -d "$root" ] || return 0
+    while IFS= read -r -d '' saved; do
+        path="${saved#"$root"/}"
+        problem="$(patch_path_problem "$dir" "$path")" || die "$problem"
+        if path_is_tracked "$dir" "$path"; then
+            echo "WARNING: not restoring $dir/$path: the pre-upgrade revision tracks it (saved copy: $saved)" >&2
+            continue
+        fi
+        log "  $module: restoring $path (created by a local patch before the cutover)"
+        run mkdir -p "$(dirname "$dir/$path")"
+        problem="$(patch_path_problem "$dir" "$path")" || die "$problem"
+        run rm -f -- "$dir/$path"
+        run cp -p -- "$saved" "$dir/$path"
+    done < <(find "$root" -type f ! -name '*.tmp' -print0)
 }
 
 cmd_stage() {
@@ -1836,6 +1990,10 @@ cmd_cutover() {
         log "Switching live checkouts to the pinned revisions"
         # From here on the host-mounted ./modules may hold new SQL that a
         # (re)started worldserver applies: rollback must restore the databases.
+        while IFS='|' read -r label rel url branch rev <&3; do
+            [ "$label" = core ] || live_absent "$label" "$rel" && continue
+            problem="$(check_patch_created_files "$(basename "$rel")" "$STACK_DIR/$rel")" || die "$problem (nothing was switched)"
+        done 3< <(upstream_repo_specs)
         mark_started SWITCH_CODE_STARTED
         while IFS='|' read -r label rel url branch rev <&3; do
             if live_absent "$label" "$rel"; then
@@ -1856,6 +2014,7 @@ cmd_cutover() {
                 run mv -T -- "$clone_tmp" "$STACK_DIR/$rel"
             elif [ "$label" != core ]; then
                 run git -C "$STACK_DIR/$rel" checkout -q -- .
+                stash_patch_created_files "$(basename "$rel")" "$STACK_DIR/$rel"
             fi
             if [ "$DRY_RUN" = true ]; then
                 run checkout_pinned_rev "$STACK_DIR/$rel" "$url" "$branch" "$rev"
@@ -2323,6 +2482,11 @@ cmd_rollback() {
             else
                 run git -C "$STACK_DIR/$rel" apply "$STATE_DIR/patches-live/${label}.diff"
             fi
+        fi
+        # Files a local patch created are untracked: the checkouts above leave
+        # this tooling's versions and do not bring back the pre-upgrade ones.
+        if [ "$label" != core ] && { step_done switch_code || started SWITCH_CODE_STARTED; }; then
+            restore_patch_created_files "$(basename "$rel")" "$STACK_DIR/$rel"
         fi
     done 3< <(upstream_repo_specs)
 
