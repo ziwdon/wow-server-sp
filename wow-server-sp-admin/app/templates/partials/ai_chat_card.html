@@ -1,0 +1,7 @@
+<div class="stat-card ai-chat-card">
+  <div class="stat-label">AI Chat</div>
+  <div class="stat-value ai-chat-value ai-chat-{{ card.tone }}">{{ card.value }}</div>
+  {% if card.sub %}<div class="stat-sub">{{ card.sub }}</div>{% endif %}
+  {% if card.note %}<div class="stat-sub">{{ card.note }}</div>{% endif %}
+  {% if card.hint %}<div class="stat-sub">{{ card.hint }}</div>{% endif %}
+</div>

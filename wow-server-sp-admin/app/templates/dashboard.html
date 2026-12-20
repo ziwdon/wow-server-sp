@@ -2,7 +2,7 @@
 {% block main %}
 <div class="dashboard-content">
 
-  <div class="stat-row">
+  <div class="stat-row stat-row-5">
     <div id="status" hx-get="/api/status" hx-trigger="load, every 10s, refresh">
       <div class="stat-card"><div class="stat-label">Server Status</div><div class="stat-value" style="color:var(--text-muted)">Loading…</div></div>
     </div>
@@ -14,6 +14,9 @@
     </div>
     <div id="backups" hx-get="/api/backups" hx-trigger="load, every 10s, refresh">
       <div class="stat-card"><div class="stat-label">Last Backup</div><div class="stat-value" style="color:var(--text-muted)">Loading…</div></div>
+    </div>
+    <div id="ai-chat" hx-get="/api/ai-chat/card" hx-trigger="load, every 60s, refresh">
+      <div class="stat-card"><div class="stat-label">AI Chat</div><div class="stat-value" style="color:var(--text-muted)">Loading…</div></div>
     </div>
   </div>
 
@@ -174,7 +177,7 @@ document.querySelectorAll('[data-action-endpoint]').forEach(function (button) {
 
 // On SSE progress events: debounced status-card refresh so the running/exited
 // state updates during long stop/restart sequences without hammering the API.
-// On SSE done events: refresh all four stat cards immediately.
+// On SSE done events: refresh all five stat cards immediately.
 var _sseStatusTimer;
 document.addEventListener('htmx:sseMessage', function(e) {
   if (!e.detail) return;
@@ -186,7 +189,7 @@ document.addEventListener('htmx:sseMessage', function(e) {
     }, 2000);
   } else if (e.detail.type === 'done') {
     clearTimeout(_sseStatusTimer);
-    ['status', 'stats', 'players', 'backups'].forEach(function(id) {
+    ['status', 'stats', 'players', 'backups', 'ai-chat'].forEach(function(id) {
       var el = document.getElementById(id);
       if (el) htmx.trigger(el, 'refresh');
     });

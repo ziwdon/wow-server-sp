@@ -26,6 +26,7 @@ import json
 import re
 import uuid
 
+from app.services import ai_chat_status as ai_chat_svc
 from app.services import backups as backups_svc
 from app.services import banish as banish_svc
 from app.services import app_events
@@ -126,6 +127,10 @@ async def lifespan(app: FastAPI):
     cloud = cloud_backup.get_service()
     await cloud.start()
     app.state.cloud_backup = cloud
+    ai_chat_monitor = ai_chat_svc.get_monitor()
+    ai_chat_monitor.start()
+    app.state.ai_chat_monitor = ai_chat_monitor
+    app.state.ai_chat_scanner = ai_chat_monitor.scanner
     try:
         yield
     finally:
@@ -134,6 +139,7 @@ async def lifespan(app: FastAPI):
             await cloud.stop()
         except Exception:  # noqa: BLE001
             log.exception("could not stop the cloud backup service cleanly")
+        await ai_chat_monitor.stop()
         await presence_announcer.stop()
         await maintenance_scheduler.stop()
 
@@ -510,6 +516,22 @@ async def api_backups(request: Request) -> HTMLResponse:
             "last_backup_human": human,
             "last_error": s.last_error,
         },
+    )
+
+
+@app.get("/api/ai-chat/card", response_class=HTMLResponse)
+async def api_ai_chat_card(request: Request) -> HTMLResponse:
+    """The dashboard's read-only AI chat card (spec 6.5): reason, count, HTTP status, times only."""
+    monitor = getattr(app.state, "ai_chat_monitor", None) or ai_chat_svc.get_monitor()
+    try:
+        status = await asyncio.to_thread(monitor.refresh)
+    except Exception:  # noqa: BLE001 - the card shows "Status unknown" instead
+        log.exception("could not build the AI chat card")
+        status = None
+    return templates.TemplateResponse(
+        request,
+        "partials/ai_chat_card.html",
+        {"card": ai_chat_svc.card_view(status)},
     )
 
 
