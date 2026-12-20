@@ -309,12 +309,26 @@ def test_env_refuses_without_an_environment_mapping(tmp_path, text):
     assert _override(stack).read_text() == text
 
 
-@pytest.mark.parametrize("spec", ["AC_X=a b", "AC_X=$HOME", 'AC_X=a"b', "ac_x=1", "AC_X"])
+@pytest.mark.parametrize("spec", ["AC_X=a  b", "AC_X= a", "AC_X=a ", "AC_X=$HOME", 'AC_X=a"b', "ac_x=1", "AC_X"])
 def test_env_refuses_unsafe_values(tmp_path, spec):
     stack = _stack(tmp_path)
     r = _run(tmp_path, stack, "--env", spec)
     assert r.returncode == 1
     assert _override(stack).read_text() == OLD_OVERRIDE
+
+
+def test_env_writes_a_value_with_inner_spaces_quoted_and_a_rerun_keeps_it(tmp_path):
+    # OllamaChat.BlacklistCommands is a comma list with multi-word commands.
+    stack = _stack(tmp_path)
+    value = "autogear,reset botAI,give leader"
+    r = _run(tmp_path, stack, "--env", f"AC_OLLAMA_CHAT_BLACKLIST_COMMANDS={value}")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f'      AC_OLLAMA_CHAT_BLACKLIST_COMMANDS: "{value}"\n' in _override(stack).read_text()
+    assert _services(stack)["ac-worldserver"]["environment"]["AC_OLLAMA_CHAT_BLACKLIST_COMMANDS"] == value
+    first = _override(stack).read_text()
+    r = _run(tmp_path, stack, "--env", f"AC_OLLAMA_CHAT_BLACKLIST_COMMANDS={value}")
+    assert r.returncode == 0 and _override(stack).read_text() == first
+    assert f"AC_OLLAMA_CHAT_BLACKLIST_COMMANDS already '{value}'" in r.stdout
 
 
 def test_the_installer_heredoc_already_carries_every_block(tmp_path):

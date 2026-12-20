@@ -21,8 +21,10 @@ LIB = SCRIPTS / "lib" / "ai-chat.sh"
 GOLDEN = REPO / "wow-server-sp-admin" / "tests" / "data" / "env_var_golden.txt"
 FAKE_KEY = "sk-ant-test-SECRET"
 
-# Spec §6.3 / plan "Global Constraints" (verbatim), as AC_* env vars. Enable is
+# Spec §6.3 / plan "Global Constraints" (verbatim), as AC_* env vars, plus the
+# owner-approved tuning of 2026-12-20 (docs/ai-chat-settings-review). Enable is
 # 0: a fresh install ships off (owner decision 3a).
+BLACKLIST = ("autogear,talents,reset botAI,summon,release,revive,leave,attack,follow,flee,stay,runaway,grind,disperse,give leader,cast,reset,ss,trainer,rti,rtsc,ll,e,ue,nc,destroy,s,b,bank,gb,u,co,ELVUI_VERSIONCHK,Asked,DPSMate_,LibGroupTalents,BLT,oRA3,Skada,HealBot,hbComms,questie,pfQuest,DBMv4-Ver,BWVQ3,reset ai,tank,offtank,healer,cc,defensive,aggressive,stance,formation,rpg,attackers,reset instances,pos,tele,teleport,homebind,unfollow,invite,uninvite,reset talents,ah,ahscan,ahbid,ahbuy,ahsell,ahcancel,reset spells,unlearn,uncast,use,followleader,stayleader,moveleader,reset path,reset state,reset all,reset dungeon,reset raid,zone info,LHC40,RECOUNT,GTFO_v,Altoholic,DS_,DataStore")
 CHAT_SETTINGS = {
     "AC_OLLAMA_CHAT_ENABLE": "0",
     "AC_OLLAMA_CHAT_PROVIDER": "anthropic",
@@ -30,14 +32,27 @@ CHAT_SETTINGS = {
     "AC_OLLAMA_CHAT_MODEL": "claude-haiku-5-5",
     "AC_OLLAMA_CHAT_TEMPERATURE": "1.0",
     "AC_OLLAMA_CHAT_THINK_MODE": "off",
-    "AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL": "0",
+    "AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL": "10",
     "AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD": "0",
     "AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES": "2",
     "AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE": "20",
     "AC_OLLAMA_CHAT_BUFF_ENABLE": "0",
+    "AC_OLLAMA_CHAT_ENABLE_WHISPER_REPLIES": "1",
+    "AC_OLLAMA_CHAT_DISABLE_REPLIES_IN_COMBAT": "0",
+    "AC_OLLAMA_CHAT_BLACKLIST_COMMANDS": BLACKLIST,
+    "AC_OLLAMA_CHAT_ENABLE_RPPERSONALITIES": "1",
+    "AC_OLLAMA_CHAT_WORKER_THREADS": "2",
+    "AC_OLLAMA_CHAT_RANDOM_CHATTER_REAL_PLAYER_DISTANCE": "80",
+    "AC_OLLAMA_CHAT_NUM_PREDICT": "256",
+    "AC_OLLAMA_CHAT_HTTP_TIMEOUT_SECONDS": "30",
+    "AC_OLLAMA_CHAT_ENABLE_CHAT_BOT_SNAPSHOT_TEMPLATE": "1",
+    "AC_OLLAMA_CHAT_MAX_CONVERSATION_HISTORY": "12",
+    "AC_OLLAMA_CHAT_MEMORY_HISTORY_TOKEN_LIMIT": "250",
+    "AC_OLLAMA_CHAT_EVENT_TYPE_GOT_ITEM__CHANCE": "25",
     "AC_PLAYERBOTS_ENABLE_BROADCASTS": "0",
     "AC_PLAYERBOTS_RANDOM_BOT_TALK": "0",
     "AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS": "0",
+    "AC_PLAYERBOTS_GUILD_REPLIES_RATE": "0",
 }
 CONFIG_KEYS = {
     "AC_OLLAMA_CHAT_ENABLE": "OllamaChat.Enable",
@@ -54,6 +69,19 @@ CONFIG_KEYS = {
     "AC_PLAYERBOTS_ENABLE_BROADCASTS": "Playerbots.EnableBroadcasts",
     "AC_PLAYERBOTS_RANDOM_BOT_TALK": "Playerbots.RandomBotTalk",
     "AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS": "Playerbots.RandomBotSuggestDungeons",
+    "AC_OLLAMA_CHAT_ENABLE_WHISPER_REPLIES": "OllamaChat.EnableWhisperReplies",
+    "AC_OLLAMA_CHAT_DISABLE_REPLIES_IN_COMBAT": "OllamaChat.DisableRepliesInCombat",
+    "AC_OLLAMA_CHAT_BLACKLIST_COMMANDS": "OllamaChat.BlacklistCommands",
+    "AC_OLLAMA_CHAT_ENABLE_RPPERSONALITIES": "OllamaChat.EnableRPPersonalities",
+    "AC_OLLAMA_CHAT_WORKER_THREADS": "OllamaChat.WorkerThreads",
+    "AC_OLLAMA_CHAT_RANDOM_CHATTER_REAL_PLAYER_DISTANCE": "OllamaChat.RandomChatterRealPlayerDistance",
+    "AC_OLLAMA_CHAT_NUM_PREDICT": "OllamaChat.NumPredict",
+    "AC_OLLAMA_CHAT_HTTP_TIMEOUT_SECONDS": "OllamaChat.HttpTimeoutSeconds",
+    "AC_OLLAMA_CHAT_ENABLE_CHAT_BOT_SNAPSHOT_TEMPLATE": "OllamaChat.EnableChatBotSnapshotTemplate",
+    "AC_OLLAMA_CHAT_MAX_CONVERSATION_HISTORY": "OllamaChat.MaxConversationHistory",
+    "AC_OLLAMA_CHAT_MEMORY_HISTORY_TOKEN_LIMIT": "OllamaChat.Memory.HistoryTokenLimit",
+    "AC_OLLAMA_CHAT_EVENT_TYPE_GOT_ITEM__CHANCE": "OllamaChat.EventTypeGotItem_Chance",
+    "AC_PLAYERBOTS_GUILD_REPLIES_RATE": "Playerbots.GuildRepliesRate",
 }
 ENV_FILE = "${OLLAMA_CHAT_ENV_FILE:-./secrets/ollama-chat.env}"
 
