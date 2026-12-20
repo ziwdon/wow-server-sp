@@ -184,7 +184,10 @@ def _run(tmp_path, tools, stack, bind, *args, **env):
         capture_output=True, text=True, timeout=60,
         env={"PATH": str(bind), "HOME": str(tmp_path), "STACK_DIR": str(stack),
              "ADMIN_STACK_DIR": str(tmp_path / "admin"), "UPGRADE_ROOT": str(tmp_path / "work"),
-             "UPGRADE_CALLS": str(tmp_path / "calls"), "MIN_FREE_GB": "0", **GIT_ENV, **env},
+             "UPGRADE_CALLS": str(tmp_path / "calls"), "MIN_FREE_GB": "0",
+             # 10:00 UTC, outside the 02:30-03:45 backup window, so the suite
+             # does not depend on the wall clock; tests of the window pass their own.
+             "UPGRADE_NOW_UTC_MIN": "600", **GIT_ENV, **env},
     )
 
 
@@ -2543,7 +2546,7 @@ def test_stage_names_its_env_tree_and_build_log_by_the_build_id(tmp_path):
     # The candidate must link OpenSSL (mod-ollama-chat's HTTPS).
     check = [line for line in _calls(tmp_path).splitlines()
              if line.startswith(f"docker run --rm --network none --entrypoint sh acore/ac-wotlk-worldserver:upgrade-{build} -c ")]
-    assert len(check) == 1 and "ldd" in check[0] and "grep -q libssl" in check[0], check
+    assert len(check) == 1 and "built without OpenSSL support" in check[0] and "! grep -q" in check[0], check
 
 
 def test_stage_fails_when_the_candidate_worldserver_does_not_link_openssl(tmp_path):
@@ -2551,7 +2554,7 @@ def test_stage_fails_when_the_candidate_worldserver_does_not_link_openssl(tmp_pa
     r = _run(tmp_path, tools, stack, bind, "stage", FAKE_NO_LIBSSL="1",
              **{f"FAKE_VERSION_{_key(TARGET_VOL)}": "v20.0"})
     assert r.returncode == 1
-    assert "does not link libssl" in r.stderr and "nothing was staged" in r.stderr
+    assert "no mod-ollama-chat with HTTPS support" in r.stderr and "nothing was staged" in r.stderr
     assert not list(staging.parent.glob("stage-*.env"))
     assert "volume create" not in _calls(tmp_path)
 
@@ -2560,7 +2563,7 @@ def test_stage_skips_the_openssl_check_without_mod_ollama_chat_in_the_specs():
     script = (SCRIPTS_DIR / "upgrade-azerothcore.sh").read_text()
     stage = script[script.index("\ncmd_stage() {"):]
     check = stage[stage.index("if has_spec mod-ollama-chat; then"):]
-    assert check.index("grep -q libssl") < check.index("\n    fi\n")
+    assert check.index("built without OpenSSL support") < check.index("\n    fi\n")
 
 
 def test_preflight_passes_on_a_four_repo_stack_and_names_the_module_the_cutover_adds(tmp_path):
@@ -2619,10 +2622,14 @@ def test_dry_run_cutover_on_a_four_repo_stack_clones_from_staging_without_networ
     assert r.returncode == 0, r.stdout + r.stderr
     src = tmp_path / "work" / "staging" / f"src-{_build_id(tools)}"
     out = r.stdout.splitlines()
-    clone = _index(out, f"+ git clone -q --no-hardlinks {src / OC_REL} {stack / OC_REL}")
-    seturl = _index(out, f"+ git -C {stack / OC_REL} remote set-url origin https://example.invalid/mod-ollama-chat.git")
+    tmp = f"{stack / OC_REL}.acup-clone"
+    clean = _index(out, f"+ rm -rf -- {tmp}")
+    clone = _index(out, f"+ git clone -q --no-hardlinks {src / OC_REL} {tmp}")
+    seturl = _index(out, f"+ git -C {tmp} remote set-url origin https://example.invalid/mod-ollama-chat.git")
+    move = _index(out, f"+ mv -T -- {tmp} {stack / OC_REL}")
     pin = _index(out, f"+ checkout_pinned_rev {stack / OC_REL} https://example.invalid/mod-ollama-chat.git main")
-    assert clone < seturl < pin
+    # The live path only ever holds a finished clone with the real origin.
+    assert clean < clone < seturl < move < pin
     assert f"+ git -C {stack / OC_REL} checkout -q -- ." not in r.stdout
     assert f"+ git -C {stack / OC_REL} tag -f" not in r.stdout
     migrate = out[_index(out, "migrate-ac-env.sh --stack-dir")]
@@ -2646,6 +2653,7 @@ def test_fresh_cutover_records_a_missing_module_as_absent(tmp_path):
     for path in (stack / "backup.sh", tools / "backup.sh"):
         _stub_script(path, "backup.sh")
     _stage_env(tmp_path, tools)
+    _absent_staging(tmp_path, tools, stack)  # the clone source the preflight checks
     r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes", "--skip-rehearsal")
     assert r.returncode == 1 and "pre-upgrade archive not found" in r.stderr, r.stdout + r.stderr
     text = ((tmp_path / "work/current").resolve() / "state.env").read_text().splitlines()
@@ -2662,6 +2670,7 @@ def test_cutover_clones_the_added_module_from_staging_and_seeds_its_conf(tmp_pat
     _stub_script(tools / "apply-local-patches.sh", "apply-local-patches.sh")
     _stub_script(tools / "migrate-ac-env.sh", "migrate-ac-env.sh", rc=1)  # record argv, stop there
     _stub_script(bind / "rm", "rm")
+    (bind / "mv").symlink_to(shutil.which("mv"))  # moves the finished clone into place (tmp_path only)
     _stopped(tmp_path, "ac-worldserver", "ac-authserver")
     for module, name in MODULE_DISTS[:3]:
         (stack / "modules" / module / "conf").mkdir()
@@ -3016,3 +3025,23 @@ def test_ai_chat_rehearsal_never_gets_the_key(tmp_path):
     assert '      AC_OLLAMA_CHAT_ENABLE: "0"\n' in copy
     # The rehearsal network is internal: the module cannot reach a provider.
     assert "docker network create --internal acup-rehearsal-net" in _calls(tmp_path)
+
+
+def test_cutover_refuses_before_any_downtime_when_staging_lacks_the_added_module(tmp_path):
+    # The staging checkout was deleted (e.g. to free disk) after stage: the
+    # clone would fail mid-switch, or fetch from the network. Refuse up front.
+    tools, stack, bind, previous = _addendum_fixture(tmp_path, ollama="absent")
+    _stage_env(tmp_path, tools)
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--previous-repo-rev", previous, "--yes", "--skip-rehearsal")
+    assert r.returncode == 1
+    assert "mod-ollama-chat: not installed yet, and the staging checkout" in r.stdout + r.stderr
+    assert "nothing was changed" in r.stderr
+    assert not any(m in _calls(tmp_path) for m in MUTATING)
+    assert not (stack / OC_REL).exists()
+
+
+def test_rollback_removes_an_unfinished_temporary_clone(tmp_path):
+    script = (SCRIPTS_DIR / "upgrade-azerothcore.sh").read_text()
+    body = script[script.index("remove_added_module() {"):]
+    body = body[:body.index("\n}\n")]
+    assert 'rm -rf -- "$path.acup-clone"' in body

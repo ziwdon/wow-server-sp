@@ -1037,7 +1037,11 @@ if [ -f "${VERIFY_SCRIPT_DIR}/upstream-versions.env" ] && [ -f "${VERIFY_SCRIPT_
             # pins but the live stack has not got yet (mod-ollama-chat between
             # deploying the five-repo tooling and the upgrade cutover).
             if [ "$rel" != "." ] && [ ! -e "${STACK_DIR}/${rel}" ]; then
-                fail "${label}: not installed (run the upgrade cutover)"
+                if [ "$label" = mod-ollama-chat ]; then
+                    fail "${label}: not installed (run the upgrade cutover)"
+                else
+                    fail "${label}: checkout ${STACK_DIR}/${rel} is missing"
+                fi
                 continue
             fi
             head_rev="$(git -C "${STACK_DIR}/${rel}" -c safe.directory='*' rev-parse HEAD 2>/dev/null || echo unknown)"

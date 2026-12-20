@@ -25,8 +25,10 @@ stage_conf_dists() {
         "$AC_STACK_DIR/modules/mod-playerbots/conf/playerbots.conf.dist"
         "$AC_STACK_DIR/modules/mod-ah-bot-plus/conf/mod_ahbot.conf.dist"
         "$AC_STACK_DIR/modules/mod-individual-progression/conf/individualProgression.conf.dist"
-        "$AC_STACK_DIR/modules/mod-ollama-chat/conf/mod_ollama_chat.conf.dist"
     )
+    # Optional: a stack the upgrade cutover has not added mod-ollama-chat to
+    # yet has no such template (the key index tolerates its absence).
+    local optional="$AC_STACK_DIR/modules/mod-ollama-chat/conf/mod_ollama_chat.conf.dist"
     for f in "${sources[@]}"; do
         if [ ! -f "$f" ]; then
             echo "WARNING: $f not found; using docs/configs copies for the key index." >&2
@@ -35,6 +37,11 @@ stage_conf_dists() {
         fi
     done
     cp "${sources[@]}" "$dest/"
+    if [ -f "$optional" ]; then
+        cp "$optional" "$dest/"
+    else
+        echo "NOTE: $optional not found (mod-ollama-chat not installed yet); its keys are not in the index." >&2
+    fi
 }
 
 cleanup() {

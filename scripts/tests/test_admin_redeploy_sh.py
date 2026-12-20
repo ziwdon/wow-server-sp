@@ -225,8 +225,9 @@ def test_candidate_stages_all_five_dists_from_the_ac_source_tree(tmp_path):
     assert "using docs/configs copies" not in result.stderr
 
 
-def test_a_four_repo_ac_stack_falls_back_to_the_docs_copies(tmp_path):
-    # Between deploying the five-repo tooling and the upgrade cutover the stack has no mod-ollama-chat.
+def test_a_four_repo_ac_stack_keeps_the_live_dists_without_the_fifth(tmp_path):
+    # Between deploying the five-repo tooling and the upgrade cutover the stack
+    # has no mod-ollama-chat: the four live dists are still used, not docs/.
     stack = _stack(tmp_path)
     ac = tmp_path / "ac"
     for rel in FIVE_DISTS[:4]:
@@ -234,7 +235,19 @@ def test_a_four_repo_ac_stack_falls_back_to_the_docs_copies(tmp_path):
         (ac / rel).write_text(f"# from {rel}\n")
     bind = _stubs(tmp_path)
     result, _ = _run(stack, bind, "healthy", extra_env={"AC_STACK_DIR": str(ac)})
-    assert "mod-ollama-chat/conf/mod_ollama_chat.conf.dist not found; using docs/configs copies" in result.stderr
+    assert "using docs/configs copies" not in result.stderr
+    assert "mod_ollama_chat.conf.dist not found (mod-ollama-chat not installed yet)" in result.stderr
+
+
+def test_a_missing_required_dist_still_falls_back_to_the_docs_copies(tmp_path):
+    stack = _stack(tmp_path)
+    ac = tmp_path / "ac"
+    for rel in FIVE_DISTS[1:]:
+        (ac / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ac / rel).write_text(f"# from {rel}\n")
+    bind = _stubs(tmp_path)
+    result, _ = _run(stack, bind, "healthy", extra_env={"AC_STACK_DIR": str(ac)})
+    assert "worldserver.conf.dist not found; using docs/configs copies" in result.stderr
 
 
 def test_both_admin_scripts_stage_the_same_five_dists():
@@ -242,8 +255,10 @@ def test_both_admin_scripts_stage_the_same_five_dists():
         text = script.read_text()
         body = text[text.index("stage_conf_dists() {"):]
         body = body[:body.index("\n}\n")]
-        assert [line.strip().strip('"').replace("$AC_STACK_DIR/", "") for line in body.splitlines()
-                if line.strip().startswith('"$AC_STACK_DIR/')] == list(FIVE_DISTS), script
+        listed = [line.strip().strip('"').replace("$AC_STACK_DIR/", "") for line in body.splitlines()
+                  if line.strip().startswith('"$AC_STACK_DIR/')]
+        assert listed == list(FIVE_DISTS[:4]), script
+        assert f'optional="$AC_STACK_DIR/{FIVE_DISTS[4]}"' in body, script
 
 
 def test_candidate_key_index_comes_from_the_ac_source_tree(tmp_path):

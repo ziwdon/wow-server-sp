@@ -666,13 +666,24 @@ live_switch_collisions() {
 # silently overwritten. Needs the pinned commits in the live checkouts (stage
 # fetches them); a dry-run stage has not fetched them yet and only notes that.
 check_live_switch_collisions() {
-    local label rel url branch rev dir hits n fails=0
+    local label rel url branch rev dir hits n fails=0 clone_src
     echo "== Live checkout switch check"
     while IFS='|' read -r label rel url branch rev <&3; do
         dir="$STACK_DIR/$rel"
         if live_absent "$label" "$rel"; then
-            # Nothing local to collide with: the cutover clones it whole.
-            check_ok "$label: not installed yet; the cutover clones it at ${rev:0:12} from the staging checkout"
+            # Nothing local to collide with: the cutover clones it whole, from
+            # the staging checkout and never from the network, so that checkout
+            # must hold the pinned commit before any downtime is spent.
+            clone_src="$(stage_get STAGING_SRC 2>/dev/null)"
+            clone_src="${clone_src:-$(staging_src)}"
+            if git -C "$clone_src/$rel" cat-file -e "${rev}^{commit}" 2>/dev/null; then
+                check_ok "$label: not installed yet; the cutover clones it at ${rev:0:12} from $clone_src/$rel"
+            elif [ "$DRY_RUN" = true ]; then
+                check_info "$label: $clone_src/$rel does not hold ${rev:0:12} yet (dry-run); not checked"
+            else
+                check_fail "$label: not installed yet, and the staging checkout $clone_src/$rel does not hold ${rev:0:12}; run 'stage' again"
+                fails=$((fails + 1))
+            fi
             continue
         fi
         if ! git -C "$dir" cat-file -e "${rev}^{commit}" 2>/dev/null; then
@@ -978,16 +989,18 @@ cmd_stage() {
             docker compose -p azerothcore-upgrade-build -f docker-compose.yml build "${BUILD_SERVICES[@]}") \
             2>&1 | tee "$UPGRADE_ROOT/staging/build-${BUILD_ID}.log"
     fi
-    # mod-ollama-chat enables HTTPS only when CMake finds OpenSSL; without it no
-    # request can reach the provider. The built binary's linkage is the proof
-    # (a cached build may not print the module's "OpenSSL found" line again).
+    # mod-ollama-chat enables HTTPS only when CMake finds OpenSSL
+    # (CPPHTTPLIB_OPENSSL_SUPPORT); without it no request can reach the
+    # provider. Linking libssl proves nothing (the core always links it), so
+    # look for the string only the non-HTTPS build compiles in (the #else of
+    # its HTTPS branch, mod-ollama-chat_httpclient.cpp).
     if has_spec mod-ollama-chat; then
-        log "Checking that the candidate worldserver links OpenSSL (mod-ollama-chat needs HTTPS)"
+        log "Checking that the candidate worldserver's mod-ollama-chat has HTTPS support"
         # The $(...) expands in the container's shell, not here.
         # shellcheck disable=SC2016
         if ! run docker run --rm --network none --entrypoint sh "acore/ac-wotlk-worldserver:${CANDIDATE_TAG}" \
-                -c 'ldd "$(command -v worldserver || echo /azerothcore/env/dist/bin/worldserver)" | grep -q libssl'; then
-            die "the candidate worldserver (acore/ac-wotlk-worldserver:${CANDIDATE_TAG}) does not link libssl: mod-ollama-chat would have no HTTPS support. Check the build log $UPGRADE_ROOT/staging/build-${BUILD_ID}.log for OpenSSL; nothing was staged"
+                -c 'bin="$(command -v worldserver || echo /azerothcore/env/dist/bin/worldserver)"; test -f "$bin" && grep -q "Ollama Chat" "$bin" && ! grep -q "HTTPS requested but the module was built without OpenSSL support" "$bin"'; then
+            die "the candidate worldserver (acore/ac-wotlk-worldserver:${CANDIDATE_TAG}) has no mod-ollama-chat with HTTPS support (built without OpenSSL, or the module is missing). Check the build log $UPGRADE_ROOT/staging/build-${BUILD_ID}.log for '[mod-ollama-chat] OpenSSL found'; nothing was staged"
         fi
     fi
 
@@ -1709,9 +1722,16 @@ cmd_cutover() {
                 # then finds the commit locally. The origin is the real URL.
                 clone_src="$(state_get STAGING_SRC)"
                 clone_src="${clone_src:-$src}"
+                # Clone beside it and move it into place only once its origin
+                # is the real URL: a run killed in between leaves no half
+                # clone at the live path (the next run removes the temp one).
                 log "  $label: cloning from the staging checkout $clone_src/$rel"
-                run git clone -q --no-hardlinks "$clone_src/$rel" "$STACK_DIR/$rel"
-                run git -C "$STACK_DIR/$rel" remote set-url origin "$url"
+                clone_tmp="$STACK_DIR/$rel.acup-clone"
+                [ "$clone_tmp" = "$STACK_DIR/modules/$label.acup-clone" ] || die "unexpected clone path $clone_tmp"
+                run rm -rf -- "$clone_tmp"
+                run git clone -q --no-hardlinks "$clone_src/$rel" "$clone_tmp"
+                run git -C "$clone_tmp" remote set-url origin "$url"
+                run mv -T -- "$clone_tmp" "$STACK_DIR/$rel"
             elif [ "$label" != core ]; then
                 run git -C "$STACK_DIR/$rel" checkout -q -- .
             fi
@@ -2059,6 +2079,11 @@ rollback_verify() {
 remove_added_module() {
     local label="$1" rel="$2" path
     path="$(added_module_path "$rel")" || die "refusing to remove $STACK_DIR/$rel (not a plain modules/<name> dir)"
+    # switch_code's temporary clone, left by a run killed before its move.
+    if [ -e "$path.acup-clone" ] && { step_done switch_code || started SWITCH_CODE_STARTED; }; then
+        log "  $label: removing the unfinished clone $path.acup-clone"
+        run rm -rf -- "$path.acup-clone"
+    fi
     if [ ! -e "$path" ]; then
         log "  $label: not installed before the cutover and not present now"
         return 0
