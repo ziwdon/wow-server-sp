@@ -160,7 +160,6 @@ container_status() {
     docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null || echo missing
 }
 
-# wait_world_initialized CONTAINER TIMEOUT — only trusts the current boot.
 # server_log_is_current STARTED_AT — the live Server.log was written by the boot
 # that started at STARTED_AT (it is truncated at every world-server start).
 server_log_is_current() {
@@ -168,9 +167,12 @@ server_log_is_current() {
     [ -f "$STACK_DIR/logs/Server.log" ] || return 1
     started_epoch="$(date -d "$1" +%s 2>/dev/null)" || return 1
     mtime="$(stat -c %Y "$STACK_DIR/logs/Server.log" 2>/dev/null)" || return 1
-    [ "$started_epoch" -gt 0 ] && [ "$mtime" -ge "$started_epoch" ]
+    # Strictly later: an old session's last write in the same second as the
+    # new start must not count (the current boot writes minutes later).
+    [ "$started_epoch" -gt 0 ] && [ "$mtime" -gt "$started_epoch" ]
 }
 
+# wait_world_initialized CONTAINER TIMEOUT — only trusts the current boot.
 wait_world_initialized() {
     local name="$1" timeout="$2" started deadline status
     started="$(docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null)" || return 1
@@ -1616,6 +1618,12 @@ cmd_cutover() {
         log "Recreating ac-database with the switched override (realm stopped, clean database stop, then up until healthy)"
         run compose stop -t "$STOP_TIMEOUT" ac-worldserver
         run compose stop ac-authserver
+        # After a reboot the login server's depends_on may still be running
+        # ac-db-import (switched images) against the database: let it finish.
+        if [ "$(container_status ac-db-import)" = running ]; then
+            log "Waiting for the running ac-db-import to finish before the database recreate"
+            run docker wait ac-db-import
+        fi
         run compose stop -t "$STOP_TIMEOUT" ac-database
         if ! run compose up -d --wait --no-build ac-database; then
             stop_realm_and_die "ac-database did not come back healthy after its recreate (docker logs ac-database); the stack was not started."
@@ -1981,7 +1989,8 @@ cmd_rollback() {
     run compose stop -t "$STOP_TIMEOUT" ac-worldserver
     run compose stop ac-authserver
     run compose stop -t "$STOP_TIMEOUT" ac-database
-    run compose up -d --wait --no-build ac-database
+    run compose up -d --wait --no-build ac-database \
+        || die "ac-database did not come back healthy after its recreate (docker logs ac-database); the realm is stopped and the databases were not restored yet. Fix the cause and re-run: $0 rollback --state $STATE_DIR"
 
     if rollback_needs_db_restore; then
         log "Restoring the databases from $(basename "$archive")"

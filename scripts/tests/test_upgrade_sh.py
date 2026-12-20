@@ -2480,3 +2480,21 @@ def test_review_resumed_boot_step_stops_a_running_realm_before_the_database(tmp_
     auth_stop = _index(lines, "docker compose stop ac-authserver |")
     db_stop = _index(lines, "docker compose stop -t 77 ac-database |")
     assert ws_stop < auth_stop < db_stop, lines
+
+
+def test_review_resumed_boot_step_waits_for_a_running_db_import_before_the_database(tmp_path):
+    # After a reboot the boot unit's login server started ac-db-import, which is
+    # still applying updates when the operator resumes the cutover.
+    tools, stack, bind, _ = _addendum_fixture(tmp_path)
+    _stub_verifier(tools)
+    _stub_script(tmp_path / "repo/wow-server-sp-admin/scripts/redeploy-azerothcore-admin.sh", "admin-redeploy")
+    docker = bind / "docker"
+    docker.write_text(docker.read_text().replace(
+        'case " ${FAKE_STOPPED:-} ac-db-import " in',
+        'case " ${FAKE_STOPPED:-} " in', 1))
+    state = _cutover_state(tmp_path, stack, _before("boot"), ADMIN_WAS_RUNNING="true",
+                           IMAGES_SWITCH_STARTED="1", BOOT_STARTED="1")
+    (state / "counts-before.txt").write_text("0 0\n")
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes", STOP_TIMEOUT="77")
+    lines = _calls(tmp_path).splitlines()
+    assert _index(lines, "docker wait ac-db-import") < _index(lines, "docker compose stop -t 77 ac-database |"), lines
