@@ -26,6 +26,8 @@ STACK_DIR="/opt/stacks/azerothcore"
 SCRIPT_SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "${SCRIPT_SOURCE_DIR}/lib/upstream-versions.sh"
+# shellcheck disable=SC1091
+source "${SCRIPT_SOURCE_DIR}/lib/ai-chat.sh"
 STATE_FILE="${HOME}/.azerothcore-install-state"
 CONFIG_FILE="${HOME}/.azerothcore-install-config"
 INSTALL_LOCK_FILE="${HOME}/.azerothcore-install.lock"
@@ -1019,6 +1021,20 @@ verify_managed_env_vars_bound_in_worldserver() {
         AC_CHAR_DELETE_METHOD
         AC_RESPAWN_DYNAMIC_RATE_CREATURE
         AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT
+        AC_OLLAMA_CHAT_ENABLE
+        AC_OLLAMA_CHAT_PROVIDER
+        AC_OLLAMA_CHAT_URL
+        AC_OLLAMA_CHAT_MODEL
+        AC_OLLAMA_CHAT_TEMPERATURE
+        AC_OLLAMA_CHAT_THINK_MODE
+        AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL
+        AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD
+        AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES
+        AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE
+        AC_OLLAMA_CHAT_BUFF_ENABLE
+        AC_PLAYERBOTS_ENABLE_BROADCASTS
+        AC_PLAYERBOTS_RANDOM_BOT_TALK
+        AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS
     )
 
     # AC_PLAYERBOTS_DATABASE_INFO is excluded: it sets a connection-string
@@ -1877,7 +1893,7 @@ if [ "$FORCE_FRESH" = true ]; then
     if [ -d "$STACK_DIR" ]; then
         # Try to stop containers gracefully first
         if [ -f "${STACK_DIR}/docker-compose.yml" ] || [ -f "${STACK_DIR}/docker-compose.override.yml" ]; then
-            if ! (cd "$STACK_DIR" && docker compose down); then
+            if ! (cd "$STACK_DIR" && with_redacted_stderr docker compose down); then
                 echo "ERROR: Could not stop the existing stack. Preserving $STACK_DIR and install state." >&2
                 echo "Fix Docker, then re-run --force-fresh." >&2
                 clean_exit 1
@@ -2169,10 +2185,11 @@ adopt_existing_install() {
         fi
         if [ -d "$STACK_DIR/modules/mod-playerbots" ] \
            && [ -d "$STACK_DIR/modules/mod-ah-bot-plus" ] \
-           && [ -d "$STACK_DIR/modules/mod-individual-progression" ]; then
-            echo "  ✓ All three modules present"
+           && [ -d "$STACK_DIR/modules/mod-individual-progression" ] \
+           && [ -d "$STACK_DIR/modules/mod-ollama-chat" ]; then
+            echo "  ✓ All four modules present"
         else
-            echo "  ✗ mod-playerbots and/or mod-ah-bot-plus and/or mod-individual-progression modules missing"
+            echo "  ✗ mod-playerbots and/or mod-ah-bot-plus and/or mod-individual-progression and/or mod-ollama-chat modules missing"
             fail=1
         fi
     else
@@ -2501,6 +2518,13 @@ https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
         echo "Install docker-compose-plugin via apt; the legacy docker-compose binary is not supported."
         exit 1
     fi
+    # The override's optional env_file (`required: false`, the AI chat key)
+    # needs Compose 2.24 or newer; an older one rejects the whole project.
+    if ! compose_version_at_least 2 24; then
+        echo "ERROR: Docker Compose $(docker compose version --short 2>/dev/null || echo unknown) is too old; 2.24 or newer is required."
+        echo "Upgrade it: sudo apt-get update && sudo apt-get install --only-upgrade docker-compose-plugin"
+        exit 1
+    fi
 
     # Docker version warn (24.x+ recommended)
     DOCKER_MAJOR="$(docker version --format '{{.Server.Version}}' 2>/dev/null | cut -d. -f1)"
@@ -2671,6 +2695,13 @@ if should_run_phase "1"; then
         "mod-individual-progression" \
         "ZhengPeiRu21/mod-individual-progression"
 
+    clone_or_verify_repo \
+        "https://github.com/DustinHendrickson/mod-ollama-chat.git" \
+        "main" \
+        "${STACK_DIR}/modules/mod-ollama-chat" \
+        "mod-ollama-chat" \
+        "DustinHendrickson/mod-ollama-chat"
+
     pin_upstream_checkouts
 
     # VERIFY Phase 1
@@ -2685,6 +2716,8 @@ if should_run_phase "1"; then
     ls modules/mod-ah-bot-plus/ | head -10
     # shellcheck disable=SC2012 # Informational listing of known alphanumeric module directories.
     ls modules/mod-individual-progression/ | head -10
+    # shellcheck disable=SC2012 # Informational listing of known alphanumeric module directories.
+    ls modules/mod-ollama-chat/ | head -10
     ls modules/mod-ah-bot-plus/conf/
 
     mark_phase_complete "1" "Repos cloned"
@@ -2864,6 +2897,12 @@ if should_run_phase "2.5"; then
 
     cd "$STACK_DIR"
 
+    # AI bot chat key directory (the override's ac-worldserver env_file). Created
+    # empty: the owner writes secrets/ollama-chat.env (mode 600) by hand, and
+    # nothing here ever creates, reads or copies that file.
+    mkdir -p "$STACK_DIR/secrets"
+    chmod 700 "$STACK_DIR/secrets"
+
     if [ -f docker-compose.override.yml ]; then
         echo "Existing docker-compose.override.yml found; backing it up before regenerating."
         cp -a docker-compose.override.yml "docker-compose.override.yml.bak.${UNIX_TS}"
@@ -2907,6 +2946,14 @@ services:
       options:
         max-size: "100m"
         max-file: "10"
+    # AI bot chat key (mod-ollama-chat): the owner writes
+    # secrets/ollama-chat.env (dir 700, file 600) with one line
+    # AC_OLLAMA_CHAT_API_KEY=<key>. Never in a backup archive. required: false
+    # (Compose >= 2.24) so a missing file never stops the world server. The
+    # admin app sets OLLAMA_CHAT_ENV_FILE to its own path of the same file.
+    env_file:
+      - path: "${OLLAMA_CHAT_ENV_FILE:-./secrets/ollama-chat.env}"
+        required: false
     ports:
       # Direct-LAN play (optional LAN_IP prompt). The Tailscale bind comes from
       # .env DOCKER_WORLD_EXTERNAL_PORT; this adds a second host bind. The
@@ -3014,6 +3061,31 @@ services:
       AC_RESPAWN_DYNAMIC_RATE_CREATURE: "10"
       AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT: "20"
 
+      # ----- mod-ollama-chat (AI bot chat: Claude Haiku via the Anthropic API) -----
+      # Off on a fresh install. To turn it on: write the key file (see env_file
+      # above), then set OllamaChat.Enable = 1 in the admin app's Settings and
+      # Apply. Temperature 1.0 is required by the model (any other value: HTTP
+      # 400); ThinkMode off sends thinking {type: disabled} (local patch:
+      # Claude Haiku 5.5 thinks by default and would spend the reply on it).
+      # Replies only in /say, party and when named; spend is capped by
+      # MaxConcurrentQueries/RateLimit here and by the Anthropic Console limit.
+      AC_OLLAMA_CHAT_ENABLE: "0"
+      AC_OLLAMA_CHAT_PROVIDER: "anthropic"
+      AC_OLLAMA_CHAT_URL: "https://api.anthropic.com/v1/messages"
+      AC_OLLAMA_CHAT_MODEL: "claude-haiku-5-5"
+      AC_OLLAMA_CHAT_TEMPERATURE: "1.0"
+      AC_OLLAMA_CHAT_THINK_MODE: "off"
+      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL: "0"
+      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD: "0"
+      AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES: "2"
+      AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE: "20"
+      AC_OLLAMA_CHAT_BUFF_ENABLE: "0"
+      # mod-playerbots' canned chatter (loot/quest broadcasts, say/yell/LFG
+      # lines, dungeon suggestions) is silenced.
+      AC_PLAYERBOTS_ENABLE_BROADCASTS: "0"
+      AC_PLAYERBOTS_RANDOM_BOT_TALK: "0"
+      AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS: "0"
+
       # ----- progression rate overrides -----
 
   ac-authserver:
@@ -3120,7 +3192,21 @@ EOF
         '      AC_MAIL_DELIVERY_DELAY: "10"' \
         '      AC_CHAR_DELETE_METHOD: "1"' \
         '      AC_RESPAWN_DYNAMIC_RATE_CREATURE: "10"' \
-        '      AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT: "20"'
+        '      AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT: "20"' \
+        '      AC_OLLAMA_CHAT_ENABLE: "0"' \
+        '      AC_OLLAMA_CHAT_PROVIDER: "anthropic"' \
+        '      AC_OLLAMA_CHAT_URL: "https://api.anthropic.com/v1/messages"' \
+        '      AC_OLLAMA_CHAT_MODEL: "claude-haiku-5-5"' \
+        '      AC_OLLAMA_CHAT_TEMPERATURE: "1.0"' \
+        '      AC_OLLAMA_CHAT_THINK_MODE: "off"' \
+        '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL: "0"' \
+        '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD: "0"' \
+        '      AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES: "2"' \
+        '      AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE: "20"' \
+        '      AC_OLLAMA_CHAT_BUFF_ENABLE: "0"' \
+        '      AC_PLAYERBOTS_ENABLE_BROADCASTS: "0"' \
+        '      AC_PLAYERBOTS_RANDOM_BOT_TALK: "0"' \
+        '      AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS: "0"'
     do
         if ! grep -qFx "$expected" docker-compose.override.yml; then
             echo "ERROR: Missing expected worldserver performance override: $expected"
@@ -3149,6 +3235,17 @@ EOF
         echo "ERROR: Missing ac-database stop_grace_period: 120s in docker-compose.override.yml"
         exit 1
     fi
+    # AI bot chat key file, optional (required: false needs Compose >= 2.24).
+    for expected in \
+        '    env_file:' \
+        "      - path: \"\${OLLAMA_CHAT_ENV_FILE:-./secrets/ollama-chat.env}\"" \
+        '        required: false'
+    do
+        if ! grep -qFx "$expected" docker-compose.override.yml; then
+            echo "ERROR: Missing ac-worldserver AI chat env_file line in docker-compose.override.yml: $expected"
+            exit 1
+        fi
+    done
 
     echo "docker-compose.override.yml written and verified."
     mark_phase_complete "2.5" "Compose override written"
@@ -3168,7 +3265,7 @@ if should_run_phase "2.6"; then
 
     COMPOSE_EFFECTIVE="$(mktemp /tmp/ac-compose-effective.XXXXXX.yml)"
     chmod 600 "$COMPOSE_EFFECTIVE"
-    docker compose config > "$COMPOSE_EFFECTIVE"
+    with_redacted_stderr docker compose config > "$COMPOSE_EFFECTIVE"
 
     fail=0
 
@@ -3256,7 +3353,21 @@ if should_run_phase "2.6"; then
         AC_MAIL_DELIVERY_DELAY \
         AC_CHAR_DELETE_METHOD \
         AC_RESPAWN_DYNAMIC_RATE_CREATURE \
-        AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT
+        AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT \
+        AC_OLLAMA_CHAT_ENABLE \
+        AC_OLLAMA_CHAT_PROVIDER \
+        AC_OLLAMA_CHAT_URL \
+        AC_OLLAMA_CHAT_MODEL \
+        AC_OLLAMA_CHAT_TEMPERATURE \
+        AC_OLLAMA_CHAT_THINK_MODE \
+        AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL \
+        AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD \
+        AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES \
+        AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE \
+        AC_OLLAMA_CHAT_BUFF_ENABLE \
+        AC_PLAYERBOTS_ENABLE_BROADCASTS \
+        AC_PLAYERBOTS_RANDOM_BOT_TALK \
+        AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS
     do
         if ! grep -qF "${var}" "$COMPOSE_EFFECTIVE"; then
             echo "MISSING env var: ${var}"
@@ -3326,7 +3437,7 @@ if should_run_phase "3"; then
     cd "$STACK_DIR"
 
     echo "Starting build at $(date -u +%Y-%m-%dT%H:%M:%SZ)..."
-    if ! docker compose build 2>&1 | tee /tmp/ac-build.log; then
+    if ! with_redacted_stderr docker compose build 2>&1 | tee /tmp/ac-build.log; then
         echo ""
         echo "════════════════════════════════════════════════════════════════"
         echo "Build FAILED. Last 80 lines of /tmp/ac-build.log:"
@@ -3383,7 +3494,7 @@ ls -ld /azerothcore/env/dist/logs || true
 '
 
     need_extract=false
-    required_templates=("mod_ahbot.conf.dist" "individualProgression.conf.dist")
+    required_templates=("mod_ahbot.conf.dist" "individualProgression.conf.dist" "mod_ollama_chat.conf.dist")
 
     if [ ! -f configs/modules/playerbots.conf.dist ] && [ ! -f configs/modules/mod_playerbots.conf.dist ]; then
         need_extract=true
@@ -3409,7 +3520,7 @@ ls -ld /azerothcore/env/dist/logs || true
                 echo "Template already present, not overwriting: $dest"
             fi
             found_templates=1
-        done < <(find modules/mod-playerbots modules/mod-ah-bot-plus modules/mod-individual-progression \
+        done < <(find modules/mod-playerbots modules/mod-ah-bot-plus modules/mod-individual-progression modules/mod-ollama-chat \
             -type f -path '*/conf/*.conf.dist' -print0 2>/dev/null || true)
 
         # Fallback for future image layouts that may install module configs into
@@ -3431,6 +3542,7 @@ ls -ld /azerothcore/env/dist/logs || true
                 echo "  modules/mod-playerbots/**/conf/*.conf.dist"
                 echo "  modules/mod-ah-bot-plus/**/conf/*.conf.dist"
                 echo "  modules/mod-individual-progression/**/conf/*.conf.dist"
+                echo "  modules/mod-ollama-chat/**/conf/*.conf.dist"
                 echo "  ${WORLDSERVER_IMAGE}:/azerothcore/env/dist/etc/modules"
                 exit 1
             fi
@@ -3462,6 +3574,8 @@ ls -ld /azerothcore/env/dist/logs || true
     ls configs/modules/playerbots.conf 2>/dev/null || ls configs/modules/mod_playerbots.conf
     ls configs/modules/individualProgression.conf.dist
     ls configs/modules/individualProgression.conf
+    ls configs/modules/mod_ollama_chat.conf.dist
+    ls configs/modules/mod_ollama_chat.conf
 
     mark_phase_complete "3.1" "Conf templates installed; live configs created"
 fi
@@ -3484,7 +3598,7 @@ if should_run_phase "4"; then
     # Stop dependent services first, then recreate ac-database so custom.cnf
     # changes are guaranteed to be loaded even when resuming after a failed run.
     docker compose stop ac-worldserver ac-authserver ac-db-import ac-client-data-init 2>/dev/null || true
-    docker compose up -d --force-recreate ac-database
+    with_redacted_stderr docker compose up -d --force-recreate ac-database
 
     echo "Waiting for ac-database to become healthy..."
     TIMEOUT_SECS=300
@@ -3492,7 +3606,7 @@ if should_run_phase "4"; then
     until docker inspect --format='{{json .State.Health.Status}}' ac-database 2>/dev/null | grep -q '"healthy"'; do
         if (( $(date +%s) - START > TIMEOUT_SECS )); then
             echo "ERROR: ac-database did not become healthy within ${TIMEOUT_SECS}s."
-            docker compose ps ac-database
+            with_redacted_stderr docker compose ps ac-database
             docker logs --tail 100 ac-database
             exit 1
         fi
@@ -3521,7 +3635,7 @@ if should_run_phase "4"; then
     if [ "${#SCALE_ARGS[@]}" -gt 0 ]; then
         echo "Scaling unwanted services to 0: ${SCALE_ARGS[*]}"
     fi
-    docker compose up -d "${SCALE_ARGS[@]}"
+    with_redacted_stderr docker compose up -d "${SCALE_ARGS[@]}"
 
     # Wait for short-lived init containers with timeout. We deliberately avoid
     # `docker wait` here: it blocks indefinitely if the container is wedged
@@ -3545,7 +3659,7 @@ if should_run_phase "4"; then
     # earlier failed run left worldserver exited before db-import completed.
     echo "Restarting ac-worldserver after DB/client-data initialization..."
     WORLD_RESTART_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    docker compose restart ac-worldserver
+    with_redacted_stderr docker compose restart ac-worldserver
     wait_for_running_container ac-worldserver 180 "worldserver"
     wait_for_playerbots_schema 300 || VERIFY4_FAIL=1
     # Give the module updater a short grace period to flush final startup log lines
@@ -3553,7 +3667,7 @@ if should_run_phase "4"; then
     sleep 10
 
     # Status overview
-    docker compose ps
+    with_redacted_stderr docker compose ps
     docker logs --since "$WORLD_RESTART_TS" --tail 250 ac-worldserver
 
     # VERIFY Phase 4
@@ -3806,7 +3920,7 @@ if should_run_phase "5"; then
         -uroot -p"${DOCKER_DB_ROOT_PASSWORD}" acore_auth \
         -e "SELECT id, name, address, localAddress, localSubnetMask, port FROM realmlist;"
 
-    docker compose restart ac-authserver
+    with_redacted_stderr docker compose restart ac-authserver
     sleep 3
     docker logs --tail 80 ac-authserver
 
@@ -4018,7 +4132,7 @@ if should_run_phase "6.1.5"; then
     source .env
 
     RESTART_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    docker compose restart ac-worldserver
+    with_redacted_stderr docker compose restart ac-worldserver
 
     echo "Waiting 15s for worldserver to come back..."
     sleep 15
@@ -4237,6 +4351,27 @@ echo ""
 echo "Boot:            The world server does not start at boot (only the database"
 echo "                  and login server do). Start it with the admin app's Start"
 echo "                  button, or: cd ${STACK_DIR} && docker compose up -d ac-worldserver"
+echo ""
+echo "AI bot chat:     installed but OFF. To turn it on (Anthropic API, billed):"
+echo "                  1. Create a key in the Anthropic Console and set a monthly spend limit there."
+echo "                  2. Write it to ${STACK_DIR}/secrets/ollama-chat.env as one line"
+echo "                     AC_OLLAMA_CHAT_API_KEY=<your key> (one line, no quotes, no spaces),"
+echo "                     readable only by you:"
+echo "                     (umask 077 && nano ${STACK_DIR}/secrets/ollama-chat.env); chmod 600 it."
+echo "                     Docker Compose reads it for every command of the stack: a quote or"
+echo "                     other malformed line makes every docker compose command fail."
+echo "                     It is never put into a backup archive: keep your own copy."
+echo "                  3. In the admin app's Settings set OllamaChat.Enable = 1 and Apply"
+echo "                     (recreates the world server, which then reads the key file)."
+# A key file that is already there is checked for its shape only (no line of
+# it is printed): Compose would otherwise fail every command and quote it.
+ai_key_problems="$(ai_chat_key_file_unusable "$STACK_DIR")"
+if [ -n "$ai_key_problems" ]; then
+    echo "  WARNING: ${STACK_DIR}/secrets/ollama-chat.env is unusable; every docker compose"
+    echo "           command of the stack fails until it is fixed:"
+    while IFS= read -r ai_key_problem; do echo "           - ${ai_key_problem}"; done <<< "$ai_key_problems"
+fi
+unset ai_key_problems ai_key_problem
 echo ""
 echo "Verify with:     ./verify-azerothcore.sh"
 echo ""

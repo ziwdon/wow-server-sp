@@ -119,6 +119,9 @@ MOD_AHBOT_REV={rev}
 MOD_IP_REPO=https://example.invalid/ip.git
 MOD_IP_BRANCH=master
 MOD_IP_REV={rev}
+MOD_OLLAMA_CHAT_REPO=https://example.invalid/oc.git
+MOD_OLLAMA_CHAT_BRANCH=main
+MOD_OLLAMA_CHAT_REV={rev}
 CLIENT_DATA_VERSION=v20.0
 """
 
@@ -133,6 +136,27 @@ def test_versions_file_is_parsed_not_sourced(tmp_path):
         f = tmp_path / "bad.env"
         f.write_text(VERSIONS.format(rev="a" * 40) + bad + "\n")
         assert _lib(f"load_upstream_versions {f}").returncode == 1, bad
+
+
+def test_upstream_repo_specs_lists_five_repos_with_mod_ollama_chat_last(tmp_path):
+    good = tmp_path / "v.env"
+    good.write_text(VERSIONS.format(rev="a" * 40))
+    r = _lib(f"load_upstream_versions {good}; upstream_repo_specs")
+    assert r.returncode == 0, r.stderr
+    labels = [line.split("|")[0] for line in r.stdout.splitlines()]
+    assert labels == ["core", "mod-playerbots", "mod-ah-bot-plus", "mod-individual-progression", "mod-ollama-chat"]
+    assert r.stdout.splitlines()[4] == (
+        f"mod-ollama-chat|modules/mod-ollama-chat|https://example.invalid/oc.git|main|{'a' * 40}")
+
+
+@pytest.mark.parametrize("replacement", ["MOD_OLLAMA_CHAT_REV=c60bdf99f6", "MOD_OLLAMA_CHAT_REV=" + "A" * 40, ""])
+def test_mod_ollama_chat_rev_must_be_a_full_sha_and_present(tmp_path, replacement):
+    text = VERSIONS.format(rev="a" * 40).replace("MOD_OLLAMA_CHAT_REV=" + "a" * 40, replacement)
+    f = tmp_path / "v.env"
+    f.write_text(text)
+    r = _lib(f"load_upstream_versions {f}")
+    assert r.returncode == 1
+    assert "MOD_OLLAMA_CHAT_REV" in r.stderr
 
 
 def test_checkout_pinned_rev_moves_the_branch_and_refuses_to_clobber_edits(tmp_path):

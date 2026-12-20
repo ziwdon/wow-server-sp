@@ -133,6 +133,13 @@ main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .stat-value.status-running { color: var(--green); }
 .stat-value.status-failed { color: var(--red); }
 .stat-value.status-stopped { color: var(--text-muted); }
+/* Dashboard: five cards (the AI chat card after Last Backup). */
+.stat-row.stat-row-5 { grid-template-columns: repeat(5, 1fr); }
+.stat-value.ai-chat-value { font-size: 0.9rem; line-height: 1.3; overflow-wrap: anywhere; }
+.stat-value.ai-chat-grey  { color: var(--text-muted); }
+.stat-value.ai-chat-green { color: var(--green); }
+.stat-value.ai-chat-amber { color: var(--gold-bright); }
+.stat-value.ai-chat-red   { color: var(--red); }
 
 /* ── Action bar ── */
 .action-bar { display: flex; align-items: center; gap: 0.5rem; flex-shrink: 0; }
@@ -691,7 +698,8 @@ pre.logview {
   }
 
   /* Stat cards: 2×2 grid instead of 4 across */
-  .stat-row {
+  .stat-row,
+  .stat-row.stat-row-5 {
     grid-template-columns: repeat(2, 1fr);
   }
 

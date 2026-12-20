@@ -52,6 +52,9 @@ Four tabs: Server.log, Playerbots.log, Errors.log, App Events.
 ### Backup Status
 Shows the latest backup status from `/opt/stacks/azerothcore/backups/`.
 
+### AI Chat Card
+Read-only card for mod-ollama-chat (AI bot chat), refreshed every 60 s. It classifies the module's failure lines in the current boot's `Server.log` (they never reach `Errors.log`, so the Errors bar stays green while chat fails): red `Key file unusable — fix it (one line, no quotes, no spaces)` (the key file exists but is unreadable or malformed, which makes every Start/Restart/Apply fail), grey `Not installed` / `World server not running` / `Off` / `Key file missing` / `Status unknown`, green `Working — no failures since the server started`, amber `<N> failures since the server started, last <HH:MM UTC> (<reason>)` (last failure over 15 min old), red `Failing — <N> failures, last <HH:MM UTC> (<reason>)` (under 15 min old, or always for `key rejected` / `no HTTPS support in this build`). Counts reset at each world-server start; after an admin restart times are marked approximate. It shows only the reason, count and HTTP status, never a log line, and checks `secrets/ollama-chat.env` only for presence and line shape (a binary scan that keeps nothing). Settings shows `OllamaChat.Url`/`Provider`/`VerifyCertificates` read-only (they decide where the key is sent; edit `docker-compose.override.yml` by hand). The eight reasons and what to do: `ref-ai-chat.md`.
+
 ### Players Panel
 Shows online real players with basic info.
 
@@ -62,22 +65,26 @@ Shows online real players with basic info.
 The Settings page allows browsing and modifying AzerothCore configuration via `AC_*` env vars.
 
 ### How it works
-1. Browse ~2016 config keys from all `.conf.dist` files (built from the AC source tree the server was built from, so the list matches the deployed version; falls back to `docs/configs/` if a file is missing)
+1. Browse ~2348 config keys from all `.conf.dist` files (built from the AC source tree the server was built from, so the list matches the deployed version; falls back to `docs/configs/` if a file is missing)
 2. Filter by "Show only modified" (default) or show all
 3. Click a key to see its description, default value, current value
 4. Edit the value and add to pending changes
 5. Click **Apply** to write changes to `docker-compose.admin.yml` and restart the worldserver
 
 ### Filters
+- **Source file** — one checkbox per `.conf.dist`: worldserver, playerbots, mod_ahbot, individualProgression, mod_ollama_chat. On a stack without `modules/mod-ollama-chat` (and no fallback copy) the fifth file is skipped with a warning and its keys are not listed
 - **Show only modified** (default) — shows keys with `source: admin` or `source: installer`
-- When unchecked — shows all ~2016 keys
+- When unchecked — shows all ~2348 keys
 - Pending-count badge and Apply button always reflect true pending state
 
+### Secret keys (AI chat)
+`OllamaChat.ApiKey` and `OllamaChat.ApiKeyHeader` are never editable and their values are never shown: the current-value column (and Apply's verify messages) say only `(set, hidden)` or `(not set)`, with the reason `secret: key file only`. The key belongs only in `/opt/stacks/azerothcore/secrets/ollama-chat.env` (see `ref-ai-chat.md`). To turn AI chat on or off, edit `OllamaChat.Enable` here (`1` / `0`) and Apply.
+
 ### Apply Flow
-1. Admin validates each AC_* against the loaded config keys (prevents silent-drop)
+1. Admin validates each AC_* against the loaded config keys (prevents silent-drop). It refuses outright while `docker-compose.admin.yml` holds `AC_OLLAMA_CHAT_API_KEY` or `AC_OLLAMA_CHAT_API_KEY_HEADER` ("remove it by hand; the AI chat key belongs only in the AC stack's secrets/ollama-chat.env"), and never writes either
 2. Snapshots current `admin.yml` to `/opt/stacks/azerothcore-admin/snapshots/admin.yml.bak.<ts>`
 3. Writes new `docker-compose.admin.yml`
-4. Restarts worldserver (same graceful path as Dashboard Restart)
+4. Restarts worldserver (same graceful path as Dashboard Restart). Start, Restart and Apply run `docker compose up` with `OLLAMA_CHAT_ENV_FILE=/ac/secrets/ollama-chat.env`, so a recreated world server picks up the AI chat key file; the admin itself never reads it
 
 ### Rollback
 If something breaks after Apply, use the Rollback button to restore the most recent snapshot.
@@ -172,7 +179,7 @@ Backups are kept for 7 days by the nightly cron run of `backup.sh`; daily prunin
 For fresh-machine disaster recovery, use `docs/runbooks/disaster-recovery.md`: reinstall AzerothCore first, copy the chosen archive to the new host, then run `./scripts/restore-azerothcore.sh /path/to/archive.tar.gz`. The script refuses an archive whose manifest `git_revisions` differ from the stack's checkouts: check out those revisions and rebuild first, or pass `--allow-version-mismatch` knowingly.
 
 ### Blocked Keys
-`AuctionHouseBot.GUIDs` is blocked — it's installer-managed and cannot be set via the admin UI.
+`AuctionHouseBot.GUIDs` is blocked — it's installer-managed and cannot be set via the admin UI. `OllamaChat.ApiKey` and `OllamaChat.ApiKeyHeader` are blocked as secrets (see "Secret keys" above). A restored `docker-compose.admin.yml` that holds the AI chat key vars is rejected.
 
 ## Cloud Backup (Proton Drive)
 
@@ -236,6 +243,7 @@ Optional panel on the **Backups** tab (**Cloud backup · Proton Drive**) that co
 | `/opt/stacks/azerothcore-admin/data/banish.json` | Banish: the time the definition was last installed (decides "Restart required" vs "Running with the definition loaded"). Never included in backup archives |
 | `/opt/stacks/azerothcore-admin/data/customization/` | Customization: `config.json` (header name, logo type and sha256) and `logo.<ext>`. Never included in backup archives |
 | `/opt/stacks/azerothcore/docker-compose.admin.yml` | Admin-written Compose overlay |
+| `/opt/stacks/azerothcore/secrets/ollama-chat.env` | AI chat key, written by the owner (AC stack, not admin). The admin only checks that it exists (ro `/ac` mount); Compose reads it for ac-worldserver at Start/Restart/Apply. Never in backups |
 | `/opt/stacks/azerothcore/backups/` | Consolidated backup archives (daily, manual, prerestore, preclear, preupgrade, prerollback) |
 
 ## Backup Format

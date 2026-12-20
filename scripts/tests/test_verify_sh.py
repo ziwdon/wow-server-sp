@@ -1,4 +1,5 @@
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -51,13 +52,15 @@ case "$1" in
   inspect)
     last="${@: -1}"
     case "$*" in
+      *Config.Env*) printf '%b' "${FAKE_WS_ENV:-}" ;;
       *ExitCode*) echo 0 ;;
       *StartedAt*) echo "${FAKE_STARTED_AT:-2026-07-12T00:00:00Z}" ;;
       *LogConfig*) echo "${FAKE_LOG_CONFIG:-json-file 100m 10}" ;;
-      *State.Status*) case " ${FAKE_NOT_RUNNING:-} " in *" $last "*) echo exited ;; *) echo running ;; esac ;;
-      *) echo running ;;
+      *State.Status*) case " ${FAKE_NOT_RUNNING:-} " in *" $last "*) echo exited ;; *) echo "${FAKE_WS_STATUS:-running}" ;; esac ;;
+      *) echo "${FAKE_WS_STATUS:-running}" ;;
     esac ;;
   exec) case "$*" in
+    *"ac-worldserver env") printf '%b' "${FAKE_EXEC_ENV:-}" ;;
     *localAddress*) echo "${FAKE_REALM_LOCAL:-}" ;;
     *data-version*) echo "INSTALLED_VERSION=${FAKE_CLIENT_DATA:-v20.0}" ;;
     *worldserver.conf*) printf '%s\\n' "${FAKE_LOADED_CONF-Playerbots.Enabled = 1}" ;;
@@ -72,7 +75,7 @@ esac
     _executable(bind / "crontab", "#!/bin/sh\necho '0 3 * * * /opt/stacks/azerothcore/backup.sh'\n")
     _executable(bind / "ss", f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(ss_output)}\n")
     _executable(bind / "systemctl", "#!/bin/sh\nexit 0\n")
-    for command in ("awk", "date", "find", "grep", "gzip", "head", "ls", "paste", "python3", "sed", "sort", "stat", "tail", "tar", "tr", "wc"):
+    for command in ("awk", "cut", "date", "find", "grep", "gzip", "head", "ls", "paste", "python3", "sed", "sort", "stat", "tail", "tar", "tr", "wc"):
         target = shutil.which(command)
         assert target, f"test prerequisite missing: {command}"
         if not (bind / command).exists():
@@ -496,3 +499,282 @@ def test_unpinned_checkouts_fail(tmp_path):
     versions = (Path(__file__).resolve().parents[1] / "upstream-versions.env").read_text()
     core_rev = next(line.split("=", 1)[1] for line in versions.splitlines() if line.startswith("AC_CORE_REV="))
     assert f"pinned {core_rev[:12]}" in r.stdout
+
+
+def _pinned_revs() -> dict[str, str]:
+    versions = (Path(__file__).resolve().parents[1] / "upstream-versions.env").read_text()
+    return dict(line.split("=", 1) for line in versions.splitlines() if "=" in line and not line.startswith("#"))
+
+
+def _fake_git_heads(stack: Path, bind: Path, heads: dict[str, str]) -> None:
+    """Replace git with a stub answering `git -C DIR ... rev-parse HEAD` from DIR/.fake-head."""
+    for rel, rev in heads.items():
+        (stack / rel).mkdir(parents=True, exist_ok=True)
+        (stack / rel / ".fake-head").write_text(rev + "\n")
+    (bind / "git").unlink(missing_ok=True)
+    _executable(bind / "git", """#!/bin/bash
+if [ "$1" = -C ] && [[ " $* " == *" rev-parse HEAD "* ]] && [ -f "$2/.fake-head" ]; then read -r head < "$2/.fake-head"; echo "$head"; exit 0; fi
+exit 1
+""")
+
+
+FIVE_DIRS = {
+    ".": "AC_CORE_REV", "modules/mod-playerbots": "MOD_PLAYERBOTS_REV", "modules/mod-ah-bot-plus": "MOD_AHBOT_REV",
+    "modules/mod-individual-progression": "MOD_IP_REV", "modules/mod-ollama-chat": "MOD_OLLAMA_CHAT_REV",
+}
+
+
+def test_check_24_passes_five_checkouts_at_their_pins(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    pins = _pinned_revs()
+    _fake_git_heads(stack, bind, {rel: pins[key] for rel, key in FIVE_DIRS.items()})
+    r = _run(stack, bind)
+    for label, key in (("core", "AC_CORE_REV"), ("mod-playerbots", "MOD_PLAYERBOTS_REV"),
+                       ("mod-ah-bot-plus", "MOD_AHBOT_REV"),
+                       ("mod-individual-progression", "MOD_IP_REV"), ("mod-ollama-chat", "MOD_OLLAMA_CHAT_REV")):
+        assert f"[OK] {label} at pinned revision {pins[key][:12]}" in r.stdout, label
+    assert "not installed (run the upgrade cutover)" not in r.stdout
+
+
+def test_check_24_fails_clearly_on_a_four_repo_stack_without_mod_ollama_chat(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    pins = _pinned_revs()
+    _fake_git_heads(stack, bind, {rel: pins[key] for rel, key in FIVE_DIRS.items() if "ollama" not in rel})
+    r = _run(stack, bind)
+    assert "[FAIL] mod-ollama-chat: not installed (run the upgrade cutover)" in r.stdout
+    assert "mod-ollama-chat is at" not in r.stdout
+    assert f"[OK] mod-individual-progression at pinned revision {pins['MOD_IP_REV'][:12]}" in r.stdout
+    # Check 26 still runs after it (the load succeeded).
+    assert "client data v20.0 matches the pin" in r.stdout
+    _assert_complete_summary(r)
+
+
+def test_check_24_reports_an_empty_mod_ollama_chat_dir_as_an_unknown_head(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    (stack / "modules" / "mod-ollama-chat").mkdir(parents=True)
+    r = _run(stack, bind)
+    assert "[FAIL] mod-ollama-chat is at unknown" in r.stdout
+
+
+AI_SECRET = "sk-ant-test-SECRET"
+AI_GEN_401 = "[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 812ms): HTTP 401: invalid x-api-key"
+AI_CRED = (
+    "[Ollama Chat] The provider rejected the credentials (HTTP 401). Check that OllamaChat.ApiKey is a valid "
+    "key for this provider and that OllamaChat.ApiKeyHeader (if set) is the header it expects."
+)
+AI_GEN_429 = "[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 140ms): HTTP 429: slow down"
+AI_POST = "[Ollama Chat] HTTP POST to api.anthropic.com:443/v1/messages failed: Could not establish connection"
+AI_GEN_CONN = "[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 10004ms): Could not establish connection"
+AI_ENV_ON = f"PATH=/usr/bin\\nAC_OLLAMA_CHAT_API_KEY={AI_SECRET}\\nAC_OLLAMA_CHAT_ENABLE=1\\n"
+
+
+def _ai_stack(tmp_path: Path, *, installed=True, key=True, log_lines=(), conf=None) -> Path:
+    stack = _stack(tmp_path)
+    if installed:
+        (stack / "modules" / "mod-ollama-chat").mkdir(parents=True)
+    if key:
+        (stack / "secrets").mkdir()
+        (stack / "secrets" / "ollama-chat.env").write_text(f"AC_OLLAMA_CHAT_API_KEY={AI_SECRET}\n")
+    if conf is not None:
+        (stack / "configs" / "modules" / "mod_ollama_chat.conf").write_text(conf)
+    (stack / "logs" / "Server.log").write_text("".join(f"{line}\n" for line in ("WORLD: World Initialized", *log_lines)))
+    return stack
+
+
+def _ai_lines(result: subprocess.CompletedProcess[str]) -> list[str]:
+    """Check 28's status line(s); the key-file permission line is separate."""
+    return [line for line in result.stdout.splitlines() if "AI chat" in line and "AI chat key file" not in line]
+
+
+@pytest.mark.parametrize(
+    "setup,env,expected",
+    [
+        ({"installed": False}, {}, "[INFO] AI chat: not installed"),
+        ({}, {"FAKE_WS_ENV": f"AC_OLLAMA_CHAT_API_KEY={AI_SECRET}\\nAC_OLLAMA_CHAT_ENABLE=0\\n"}, "[INFO] AI chat: off"),
+        ({"conf": "OllamaChat.Enable = 0\n"}, {"FAKE_WS_ENV": f"AC_OLLAMA_CHAT_API_KEY={AI_SECRET}\\n"}, "[INFO] AI chat: off"),
+        ({"key": False}, {"FAKE_WS_ENV": AI_ENV_ON}, "[INFO] AI chat: on, key file missing"),
+        ({}, {"FAKE_WS_ENV": AI_ENV_ON}, "[INFO] AI chat: on, no failures this boot"),
+        (
+            {"log_lines": (AI_GEN_401, AI_CRED, AI_GEN_429)},
+            {"FAKE_WS_ENV": AI_ENV_ON},
+            "[INFO] AI chat: on, 2 failures this boot, last: spend limit or rate limit (HTTP 429)",
+        ),
+        (
+            {"log_lines": (AI_GEN_401, AI_CRED)},
+            {"FAKE_WS_ENV": AI_ENV_ON},
+            "[INFO] AI chat: on, 1 failure this boot, last: key rejected (HTTP 401)",
+        ),
+        (
+            {"log_lines": (AI_POST, AI_GEN_CONN)},
+            {"FAKE_WS_ENV": AI_ENV_ON},
+            "[INFO] AI chat: on, 1 failure this boot, last: network error",
+        ),
+        (
+            {"log_lines": (AI_GEN_401,)},
+            {"FAKE_WS_ENV": AI_ENV_ON, "FAKE_WS_STATUS": "exited"},
+            "[INFO] AI chat: status unknown (world server not running)",
+        ),
+    ],
+)
+def test_ai_chat_status_is_one_info_line(tmp_path, setup, env, expected):
+    stack = _ai_stack(tmp_path, **setup)
+    result = _run(stack, _stubs(tmp_path), **env)
+    assert _ai_lines(result) == [expected]
+    _assert_complete_summary(result)
+
+
+def test_ai_chat_unreadable_server_log_is_status_unknown(tmp_path):
+    stack = _ai_stack(tmp_path)
+    (stack / "logs" / "Server.log").unlink()
+    (stack / "logs" / "Server.log").mkdir()
+    result = _run(stack, _stubs(tmp_path), FAKE_WS_ENV=AI_ENV_ON)
+    assert _ai_lines(result) == ["[INFO] AI chat: status unknown (Server.log unreadable)"]
+
+
+def test_ai_chat_line_never_fails_and_never_prints_the_key_or_a_provider_message(tmp_path):
+    # Same stack shape (module installed, key file present), no failure lines.
+    control = _run(_ai_stack(tmp_path / "control"), _stubs(tmp_path / "control"), FAKE_WS_ENV=AI_ENV_ON)
+    stack = _ai_stack(
+        tmp_path / "case",
+        log_lines=(AI_GEN_401, AI_CRED, f"[Ollama Chat] Delivery exception: {AI_SECRET}"),
+    )
+    result = _run(stack, _stubs(tmp_path / "case"), FAKE_WS_ENV=AI_ENV_ON)
+    assert _ai_lines(result) == ["[INFO] AI chat: on, 2 failures this boot, last: network error"]
+    assert result.stdout.count("[FAIL]") == control.stdout.count("[FAIL]")
+    assert result.returncode == control.returncode
+    for text in (result.stdout, result.stderr):
+        assert AI_SECRET not in text
+        assert "invalid x-api-key" not in text
+        assert "[Ollama Chat]" not in text
+    _assert_complete_summary(result)
+
+
+# AI chat installer settings (Check 8 / Check 12), key-file permissions, redaction.
+
+def _installer_override() -> str:
+    install = (VERIFY_SH.parent / "install-azerothcore.sh").read_text()
+    return re.search(r"cat > docker-compose\.override\.yml <<'EOF'\n(.*?)\nEOF\n", install, re.S).group(1) + "\n"
+
+
+AI_CHAT_VARS = (
+    "AC_OLLAMA_CHAT_ENABLE", "AC_OLLAMA_CHAT_PROVIDER", "AC_OLLAMA_CHAT_URL", "AC_OLLAMA_CHAT_MODEL",
+    "AC_OLLAMA_CHAT_TEMPERATURE", "AC_OLLAMA_CHAT_THINK_MODE", "AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL",
+    "AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD", "AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES",
+    "AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE", "AC_OLLAMA_CHAT_BUFF_ENABLE",
+    "AC_PLAYERBOTS_ENABLE_BROADCASTS", "AC_PLAYERBOTS_RANDOM_BOT_TALK", "AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS",
+)
+AI_CHAT_CONF = (
+    "OllamaChat.Enable = 1\nOllamaChat.Provider = ollama\nOllamaChat.Url = x\nOllamaChat.Model = m\n"
+    "OllamaChat.Temperature = 0.8\nOllamaChat.ThinkMode = auto\nOllamaChat.PlayerReplyChance.Channel = 60\n"
+    "OllamaChat.PlayerReplyChance.Guild = 70\nOllamaChat.MaxConcurrentQueries = 0\n"
+    "OllamaChat.RateLimit.GlobalPerMinute = 40\nOllamaChat.Buff.Enable = 1\nOllamaChat.ApiKey =\n"
+    "Playerbots.EnableBroadcasts = 1\nPlayerbots.RandomBotTalk = 1\nPlayerbots.RandomBotSuggestDungeons = 1\n"
+)
+
+
+def _chat_fail_lines(result) -> list[str]:
+    return [line for line in result.stdout.splitlines()
+            if line.startswith("[FAIL]") and any(var in line for var in AI_CHAT_VARS)]
+
+
+def test_chat_settings_are_not_expected_on_a_stack_without_the_module(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    r = _run(stack, bind)
+    assert _chat_fail_lines(r) == []
+    assert "OLLAMA_CHAT_ENV_FILE" not in r.stdout
+
+
+def test_chat_settings_are_required_once_the_module_is_installed(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    (stack / "modules" / "mod-ollama-chat").mkdir(parents=True)
+    r = _run(stack, bind)
+    fails = _chat_fail_lines(r)
+    assert any(line.startswith("[FAIL] docker-compose.override.yml missing line:")
+               and line.endswith(' AC_OLLAMA_CHAT_ENABLE: "0"') for line in fails), fails
+    assert "[FAIL] AC env var missing from ac-worldserver environment: AC_PLAYERBOTS_RANDOM_BOT_TALK" in fails
+    assert any("OLLAMA_CHAT_ENV_FILE" in line for line in r.stdout.splitlines() if line.startswith("[FAIL]"))
+    _assert_complete_summary(r)
+
+
+def test_chat_settings_pass_on_an_installed_stack_and_never_print_the_key(tmp_path):
+    stack, bind = _stack(tmp_path), _stubs(tmp_path)
+    (stack / "modules" / "mod-ollama-chat").mkdir(parents=True)
+    stack.joinpath("docker-compose.override.yml").write_text(_installer_override())
+    stack.joinpath("docker-compose.admin.yml").write_text(
+        f"services:\n  ac-worldserver:\n    environment:\n      AC_OLLAMA_CHAT_ENABLE: '1'\n"
+        f"      AC_OLLAMA_CHAT_API_KEY: '{AI_SECRET}'\n")
+    env = "".join(f"{var}=1\\n" for var in AI_CHAT_VARS) + f"AC_OLLAMA_CHAT_API_KEY={AI_SECRET}\\n"
+    r = _run(stack, bind, FAKE_EXEC_ENV=env, FAKE_LOADED_CONF=AI_CHAT_CONF)
+    assert _chat_fail_lines(r) == []
+    assert "[OK] AC env var maps to OllamaChat.Enable: AC_OLLAMA_CHAT_ENABLE" in r.stdout
+    assert "[OK] AC env var maps to Playerbots.RandomBotTalk: AC_PLAYERBOTS_RANDOM_BOT_TALK" in r.stdout
+    assert "OLLAMA_CHAT_ENV_FILE" not in "".join(line for line in r.stdout.splitlines() if "[FAIL]" in line)
+    for text in (r.stdout, r.stderr):
+        assert AI_SECRET not in text
+
+
+def _key_lines(result) -> list[str]:
+    return [line for line in result.stdout.splitlines() if "AI chat key file" in line]
+
+
+def test_key_file_permissions_are_reported_as_info_only(tmp_path):
+    stack = _ai_stack(tmp_path)
+    (stack / "secrets").chmod(0o700)
+    (stack / "secrets" / "ollama-chat.env").chmod(0o600)
+    r = _run(stack, _stubs(tmp_path), FAKE_WS_ENV=AI_ENV_ON)
+    assert len(_key_lines(r)) == 1 and _key_lines(r)[0].startswith("[INFO] AI chat key file: ok (mode 600, owner ")
+    assert AI_SECRET not in r.stdout + r.stderr
+
+
+def test_key_file_with_loose_permissions_needs_attention_but_never_fails(tmp_path):
+    good = _ai_stack(tmp_path / "good")
+    (good / "secrets").chmod(0o700)
+    (good / "secrets" / "ollama-chat.env").chmod(0o600)
+    control = _run(good, _stubs(tmp_path / "good"), FAKE_WS_ENV=AI_ENV_ON)
+    stack = _ai_stack(tmp_path / "loose")
+    (stack / "secrets" / "ollama-chat.env").chmod(0o644)
+    (stack / "secrets").chmod(0o755)
+    r = _run(stack, _stubs(tmp_path / "loose"), FAKE_WS_ENV=AI_ENV_ON)
+    assert _key_lines(r) == ["[INFO] AI chat key file: needs attention: mode 644 (want 600); secrets/ mode 755 (want 700)"]
+    assert r.stdout.count("[FAIL]") == control.stdout.count("[FAIL]")
+    assert AI_SECRET not in r.stdout + r.stderr
+
+
+def test_key_file_absent_reports_only_a_loose_secrets_dir(tmp_path):
+    stack = _ai_stack(tmp_path, key=False)
+    (stack / "secrets").mkdir(mode=0o755)
+    (stack / "secrets").chmod(0o755)
+    r = _run(stack, _stubs(tmp_path), FAKE_WS_ENV=AI_ENV_ON)
+    assert _key_lines(r) == ["[INFO] AI chat key file: absent; secrets/ mode 755 (want 700)"]
+
+
+@pytest.mark.parametrize("content, note", [
+    (f'AC_OLLAMA_CHAT_API_KEY="{AI_SECRET}\n', "line 1 is malformed (want one line AC_OLLAMA_CHAT_API_KEY=<key>: "
+                                               "no quotes, no spaces)"),
+    (f"AC_OLLAMA_CHAT_API_KEY={AI_SECRET}\nAC_OLLAMA_CHAT_API_KEY={AI_SECRET}\n",
+     "has more than one AC_OLLAMA_CHAT_API_KEY= line"),
+])
+def test_a_malformed_key_file_needs_attention_but_never_fails_and_is_never_printed(tmp_path, content, note):
+    good = _ai_stack(tmp_path / "good")
+    (good / "secrets").chmod(0o700)
+    (good / "secrets" / "ollama-chat.env").chmod(0o600)
+    control = _run(good, _stubs(tmp_path / "good"), FAKE_WS_ENV=AI_ENV_ON)
+    stack = _ai_stack(tmp_path / "bad")
+    (stack / "secrets").chmod(0o700)
+    (stack / "secrets" / "ollama-chat.env").write_text(content)
+    (stack / "secrets" / "ollama-chat.env").chmod(0o600)
+    r = _run(stack, _stubs(tmp_path / "bad"), FAKE_WS_ENV=AI_ENV_ON)
+    lines = _key_lines(r)
+    assert len(lines) == 1 and lines[0].startswith("[INFO] AI chat key file: needs attention: ") and note in lines[0], lines
+    assert r.stdout.count("[FAIL]") == control.stdout.count("[FAIL]")
+    assert r.returncode == control.returncode
+    assert AI_SECRET not in r.stdout + r.stderr
+
+
+def test_a_spend_cap_400_is_reported_as_spend_limit(tmp_path):
+    line = ("[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 85ms): HTTP 400: Your credit balance "
+            "is too low to access the Anthropic API.")
+    stack = _ai_stack(tmp_path, log_lines=(line,))
+    r = _run(stack, _stubs(tmp_path), FAKE_WS_ENV=AI_ENV_ON)
+    assert _ai_lines(r) == ["[INFO] AI chat: on, 1 failure this boot, last: spend limit or rate limit (HTTP 400)"]
+    assert "credit balance" not in r.stdout

@@ -546,6 +546,8 @@ Default distributions (PvP specs are all 0 — disabled by default):
 
 ## PLAYERBOTS SYSTEM SETTINGS — CHAT SETTINGS
 
+> **This server:** the installer's `docker-compose.override.yml` sets `AC_PLAYERBOTS_RANDOM_BOT_TALK: "0"` and `AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS: "0"` (and `AC_PLAYERBOTS_ENABLE_BROADCASTS: "0"`, below), whether or not AI chat is on: mod-ollama-chat's LLM replies replace mod-playerbots' canned chatter, which would otherwise talk over it. Set them back to `1` in the admin Settings page if you want the canned lines (e.g. with AI chat off). See `ref-ai-chat.md`.
+
 | Key | Default | Description |
 |-----|---------|-------------|
 | Playerbots.CommandPrefix | "" | Prefix required before bot chat commands |
@@ -567,7 +569,7 @@ Default distributions (PvP specs are all 0 — disabled by default):
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| Playerbots.EnableBroadcasts | 1 | Enable or disable all broadcasts globally |
+| Playerbots.EnableBroadcasts | 1 | Enable or disable all broadcasts globally (this server: `0` in the installer override — loot/quest/level-up announcements are silenced for AI chat) |
 | Playerbots.BroadcastToGuildGlobalChance | 30000 | Global chance for guild channel broadcasts (0–30000) |
 | Playerbots.BroadcastToWorldGlobalChance | 30000 | Global chance for world channel broadcasts |
 | Playerbots.BroadcastToGeneralGlobalChance | 30000 | Global chance for general channel broadcasts |

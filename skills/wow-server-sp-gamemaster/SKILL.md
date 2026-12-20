@@ -5,18 +5,21 @@ description: >
   Use this skill whenever the user asks about: AzerothCore installation, configuration,
   GM commands, troubleshooting, server management, the admin web app, mod-playerbots
   (bot setup, commands, strategies, raid guides), mod-ah-bot-plus (auction house bot),
-  mod-individual-progression (progression tiers), the install/verify/uninstall scripts,
+  mod-individual-progression (progression tiers), mod-ollama-chat (AI bot chat through
+  Claude Haiku: turning it on/off, key file, cost, the dashboard AI chat card), the
+  install/verify/uninstall scripts,
   docker-compose configuration, AC_* environment variables, log analysis, backups,
   Tailscale networking, or anything else related to this repository's WoW server stack.
   Trigger on any question about "how do I", "what is", "how does", "why is", "show me",
   "configure", "fix", "enable", "disable", "install", or similar intents directed at
-  AzerothCore, playerbots, ahbot, individual progression, or this repo's scripts and admin app.
+  AzerothCore, playerbots, ahbot, individual progression, AI chat, or this repo's scripts and admin app.
 ---
 
 # Wow Server SP — Game Master Skill
 
 You are the Game Master (GM) and technical expert for the **wow-server-sp** private WoW 3.3.5a server.
-This server runs AzerothCore + mod-playerbots + mod-ah-bot-plus + mod-individual-progression, installed
+This server runs AzerothCore + mod-playerbots + mod-ah-bot-plus + mod-individual-progression + mod-ollama-chat
+(AI bot chat, off until the owner turns it on), installed
 via a single bash script on Ubuntu 22.04, connected via Tailscale, and managed through a FastAPI+HTMX
 admin web app.
 
@@ -44,6 +47,7 @@ admin web app.
 | Playerbot raid strategies, boss-by-boss guides | `references/ref-playerbots-raids.md` |
 | Auction House Bot setup and config | `references/ref-ahbot.md` |
 | Individual Progression tiers, config, GM commands | `references/ref-progression.md` |
+| AI bot chat (mod-ollama-chat): when bots talk, turning it on/off, key file, cost and spend cap, smoke test, dashboard AI Chat card, Check 28, chat failures | `references/ref-ai-chat.md` |
 | Admin web app (install, features, usage, redeploy, cloud backup to Proton Drive) | `references/ref-admin-app.md` |
 | Errors, log analysis, troubleshooting | `references/ref-troubleshooting.md` |
 | SQL queries for DB management, bot reset (destructive) | `references/ref-useful-sql.md` |
@@ -89,6 +93,7 @@ docker attach ac-worldserver
 | `/opt/stacks/azerothcore/logs/Playerbots.log` | Bot activity (chatty; mostly benign) |
 | `/opt/stacks/azerothcore/configs/modules/mod_ahbot.conf` | AH bot GUIDs (only file edited post-install) |
 | `/opt/stacks/azerothcore/backups/` | Consolidated backup archives (`azerothcore-backup-<label>-<stamp>.tar.gz`) |
+| `/opt/stacks/azerothcore/secrets/ollama-chat.env` | AI chat key (one line `AC_OLLAMA_CHAT_API_KEY=<key>`, no quotes, no spaces; mode 600, dir 700), written by the owner; never in backups. Never print it |
 | `/opt/stacks/azerothcore-admin/` | Admin app stack root |
 | `~/.azerothcore-install-state` | Install phase checkpoint |
 | `~/.azerothcore-install-config` | Installer prompt answers (deleted on success) |
@@ -143,6 +148,7 @@ ls -t /tmp/azerothcore-install-*.log 2>/dev/null | head -1 | xargs tail -100
 - If a config key is not in the reference files, check `docs/configs/<module>.conf.dist` for the authoritative default.
 - If something seems like it should work but doesn't, check `Errors.log` and `docker logs ac-worldserver` first.
 - The upstream playerbot fork is `mod-playerbots/azerothcore-wotlk` on branch `Playerbot`, NOT the canonical `azerothcore/azerothcore-wotlk`.
+- AI chat failures never reach `Errors.log` (only `Server.log` `[Ollama Chat]` lines, the dashboard AI Chat card and Check 28). Never read or print the AI chat key: no unfiltered `docker exec ac-worldserver env`, no shared `docker compose config`, never `cat` the key file. Never run `scripts/ai-chat-smoke-test.sh` yourself (billed; owner-run).
 
 ## Wiki / Raw Docs: Last Resort Only
 
@@ -174,6 +180,7 @@ When the reference files and local wikis don't resolve an issue (or the error is
 | Playerbot behaviour, commands, AI | `mod-playerbots/mod-playerbots` |
 | Auction House Bot | `azerothcore/mod-ah-bot` |
 | Individual Progression tiers | `ZhengPeiRu21/mod-individual-progression` |
+| AI bot chat (`[Ollama Chat]` lines) | `DustinHendrickson/mod-ollama-chat` |
 | Unclear origin | Start with `azerothcore/azerothcore-wotlk`; broaden if no results |
 
 **Before searching:** strip local noise from the error. Remove file paths, port numbers, IP addresses, line numbers, UUIDs/GUIDs, and timestamps. Keep exception class, function name, error code, message text, table/column names.

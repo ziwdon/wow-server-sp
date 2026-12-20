@@ -27,6 +27,7 @@ import docker.errors
 
 from app.services.backups import resolve_backup_archive
 from app.services.console import WorldserverConsole
+from app.services.config_policy import AI_CHAT_KEY_FILE, redact, redact_secrets
 from app.services.docker_client import WORLDSERVER, inspect_worldserver
 from app.services.env_var import config_key_to_ac_env_var
 from app.state import db_credentials
@@ -603,14 +604,27 @@ REVISION_DIRS = {
     "mod-playerbots": "modules/mod-playerbots",
     "mod-ah-bot-plus": "modules/mod-ah-bot-plus",
     "mod-individual-progression": "modules/mod-individual-progression",
+    "mod-ollama-chat": "modules/mod-ollama-chat",
 }
+# Modules a stack may not have yet: the upgrade cutover adds them, and
+# backup.sh leaves them out of git_revisions while the dir does not exist.
+# "Absent from the manifest and absent on disk" is a match; one side only is a
+# mismatch; unknown still fails closed. Keep in sync with restore-azerothcore.sh.
+OPTIONAL_REVISION_KEYS = frozenset({"mod-ollama-chat"})
+ABSENT = "absent"
 
 
 def current_stack_revisions(ac_stack: Path) -> dict[str, str]:
-    """HEAD of the core and each module checkout; "unknown" when unreadable."""
+    """HEAD of the core and each module checkout; "unknown" when unreadable.
+
+    An optional module whose dir does not exist at all is ``"absent"``.
+    """
     out: dict[str, str] = {}
     for key, rel in REVISION_DIRS.items():
         repo = ac_stack / rel
+        if key in OPTIONAL_REVISION_KEYS and not os.path.lexists(repo):
+            out[key] = ABSENT
+            continue
         rev = ""
         # Only a checkout with its own .git (file or dir) counts: git would
         # otherwise walk up and report a parent repo's HEAD for a plain directory.
@@ -639,6 +653,16 @@ def revision_mismatch(manifest: dict, current: dict[str, str]) -> str | None:
         archived = {}
     for key in REVISION_DIRS:
         want, have = archived.get(key), current.get(key)
+        if key in OPTIONAL_REVISION_KEYS:
+            in_archive, on_disk = key in archived, have != ABSENT
+            if not in_archive and not on_disk:
+                continue
+            if not in_archive:
+                return (f"archive has no {key} but the server has it installed; cross-version restores "
+                        "are host-only: scripts/restore-azerothcore.sh after checking out the archive's revisions")
+            if not on_disk:
+                return (f"archive was taken with {key} but the server does not have it; cross-version restores "
+                        "are host-only: scripts/restore-azerothcore.sh after checking out the archive's revisions")
         if not isinstance(want, str) or want in ("", "unknown") or have in (None, "", "unknown"):
             return (f"cannot confirm the {key} revision of this archive; restore it with "
                     "scripts/restore-azerothcore.sh (--allow-version-mismatch accepts unknown revisions)")
@@ -927,9 +951,17 @@ def _ac_compose_base_args(ac_container_path: Path) -> tuple[list[str], dict[str,
         "--env-file", str(env_path),
     ]
 
-    # Override env_file path to the absolute container path so the CLI can read
-    # it; the --project-directory host path is not accessible inside the container.
-    extra_env = {"DOCKER_AC_ENV_FILE": str(ac_container_path / "conf/dist/env.ac")}
+    # Override env_file paths to the absolute container paths so the CLI can read
+    # them; the --project-directory host path is not accessible inside the
+    # container. Compose reads env_file on the client side (here) and passes the
+    # values to the daemon, so /ac/... is the right path for both. The AI chat
+    # key (override.yml: `${OLLAMA_CHAT_ENV_FILE:-./secrets/ollama-chat.env}`,
+    # required: false) is read only by Compose; this code never opens it, and
+    # Compose's stderr is redacted before it is shown (redact_secrets).
+    extra_env = {
+        "DOCKER_AC_ENV_FILE": str(ac_container_path / "conf/dist/env.ac"),
+        "OLLAMA_CHAT_ENV_FILE": str(ac_container_path / AI_CHAT_KEY_FILE),
+    }
 
     return cmd_args, extra_env
 
@@ -993,7 +1025,9 @@ def run_start(*, on_progress: ProgressCb) -> ActionResult:
         on_progress("compose_up", "docker compose up timed out")
         return ActionResult.TIMEOUT
     if result.returncode != 0:
-        on_progress("compose_up", f"compose up FAILED: {result.stderr}")
+        # Compose quotes an env_file value it cannot parse (the AI chat key file)
+        # in its error: never pass its stderr on unredacted.
+        on_progress("compose_up", f"compose up FAILED: {redact_secrets(result.stderr)}")
         return ActionResult.ERROR
 
     on_progress("wait_init", "waiting for World initialized line")
@@ -1150,8 +1184,11 @@ def verify_env_vars_bound(
         # (a) Presence.
         got = live.get(var)
         if got != str(want):
-            on_progress("verify", f"{var}: expected {want!r}, got {got!r}")
-            failures.append(VerifyFailure(var, key, f"value mismatch: got {got!r}"))
+            shown_want, shown_got = redact(var, str(want)), redact(var, got or "")
+            if got is None:
+                shown_got = None
+            on_progress("verify", f"{var}: expected {shown_want!r}, got {shown_got!r}")
+            failures.append(VerifyFailure(var, key, f"value mismatch: got {shown_got!r}"))
             continue
         # (b) Reverse-mapping — silent-drop trap.
         if var not in loaded_envs:

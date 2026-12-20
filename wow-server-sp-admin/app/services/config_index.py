@@ -211,24 +211,30 @@ def parse_dist_file(path: Path) -> list[KeyEntry]:
     return entries
 
 
-DIST_FILE_NAMES = (
+REQUIRED_DIST_FILE_NAMES = (
     "worldserver.conf.dist",
     "playerbots.conf.dist",
     "mod_ahbot.conf.dist",
     "individualProgression.conf.dist",
 )
+# A module the deployed stack may not have yet (the upgrade cutover adds
+# mod-ollama-chat): its dist is indexed when staged, skipped with a warning
+# when not (e.g. a docs/configs fallback without the copy).
+OPTIONAL_DIST_FILE_NAMES = ("mod_ollama_chat.conf.dist",)
+DIST_FILE_NAMES = REQUIRED_DIST_FILE_NAMES + OPTIONAL_DIST_FILE_NAMES
 
 
 def build_key_index(dist_dir: Path) -> dict[str, KeyEntry]:
-    """Return {key: KeyEntry} merged across all four dist files.
+    """Return {key: KeyEntry} merged across the dist files in DIST_FILE_NAMES.
 
-    If the same key appears in multiple files (rare), the first occurrence
-    wins; emit a warning via the standard logging module.
+    The four REQUIRED_DIST_FILE_NAMES must exist; a missing optional one is
+    skipped with a warning. If the same key appears in multiple files (rare),
+    the first occurrence wins; emit a warning via the standard logging module.
     """
     import logging
 
     log = logging.getLogger(__name__)
-    missing = [name for name in DIST_FILE_NAMES if not (dist_dir / name).exists()]
+    missing = [name for name in REQUIRED_DIST_FILE_NAMES if not (dist_dir / name).exists()]
     if missing:
         raise FileNotFoundError(
             "missing required dist files in "
@@ -238,6 +244,9 @@ def build_key_index(dist_dir: Path) -> dict[str, KeyEntry]:
     index: dict[str, KeyEntry] = {}
     for name in DIST_FILE_NAMES:
         path = dist_dir / name
+        if name in OPTIONAL_DIST_FILE_NAMES and not path.exists():
+            log.warning("optional dist file %s not found in %s; its keys are not indexed", name, dist_dir)
+            continue
         for entry in parse_dist_file(path):
             if entry.key in index:
                 log.warning(

@@ -30,8 +30,10 @@ def _array(text: str, marker: str) -> set[str]:
 
 def test_managed_static_env_var_lists_stay_in_sync():
     install_managed = _array(INSTALL, r"local managed_vars")
-    verify_managed = _array(VERIFY, r"managed_vars")
-    override_expected = _array(VERIFY, r"OVERRIDE_EXPECTED")
+    # The verifier expects the AI chat lines only on a stack that has
+    # mod-ollama-chat (a separate array it appends then).
+    verify_managed = _array(VERIFY, r"(?<![A-Z_])managed_vars") | _array(VERIFY, r"AI_CHAT_MANAGED_VARS")
+    override_expected = _array(VERIFY, r"(?<![A-Z_])OVERRIDE_EXPECTED") | _array(VERIFY, r"AI_CHAT_OVERRIDE_EXPECTED")
     phase26 = set(re.findall(
         r"\bAC_[A-Z0-9_]+\b",
         re.search(r"# Worldserver overrides must be present.*?done", INSTALL, re.S).group(0),
@@ -256,7 +258,8 @@ def test_intentional_shellcheck_cases_are_narrowly_suppressed_and_documented():
 
     assert INSTALL.count("# shellcheck disable=SC2001") == 1
     assert INSTALL.count("# shellcheck disable=SC2016") == 1
-    assert INSTALL.count("# shellcheck disable=SC2012") == 3
+    assert INSTALL.count("# shellcheck disable=SC2012") == 4
+    assert "four `ls modules/mod-…/ | head -10` lines" in claude
     assert "shellcheck scripts/*.sh wow-server-sp-admin/scripts/*.sh" in claude
     assert "narrow local suppressions" in claude
 
@@ -311,9 +314,47 @@ def test_phase1_pins_upstream_revisions_and_applies_local_patches():
 
 def test_upstream_versions_file_pins_full_shas():
     versions = (Path(__file__).resolve().parents[1] / "upstream-versions.env").read_text()
-    for key in ("AC_CORE_REV", "MOD_PLAYERBOTS_REV", "MOD_AHBOT_REV", "MOD_IP_REV"):
+    for key in ("AC_CORE_REV", "MOD_PLAYERBOTS_REV", "MOD_AHBOT_REV", "MOD_IP_REV", "MOD_OLLAMA_CHAT_REV"):
         value = next(l.split("=", 1)[1] for l in versions.splitlines() if l.startswith(key + "="))
         assert len(value) == 40 and all(c in "0123456789abcdef" for c in value), key
+
+
+def test_upstream_versions_file_pins_mod_ollama_chat():
+    versions = (Path(__file__).resolve().parents[1] / "upstream-versions.env").read_text().splitlines()
+    assert "MOD_OLLAMA_CHAT_REPO=https://github.com/DustinHendrickson/mod-ollama-chat.git" in versions
+    assert "MOD_OLLAMA_CHAT_BRANCH=main" in versions
+    assert "MOD_OLLAMA_CHAT_REV=c60bdf99f60278664e2c2bf7f0ea86a0d44b1fd4" in versions
+    keys = [line.split("=", 1)[0] for line in versions if "=" in line and not line.startswith("#")]
+    assert keys.index("MOD_OLLAMA_CHAT_REPO") == keys.index("MOD_IP_REV") + 1
+
+
+def test_phase1_clones_mod_ollama_chat_before_pinning():
+    phase1 = INSTALL[INSTALL.index('banner "1" "Clone AzerothCore + modules"'):INSTALL.index('mark_phase_complete "1"')]
+    clone = phase1.index('"https://github.com/DustinHendrickson/mod-ollama-chat.git"')
+    assert phase1.index("pin_upstream_checkouts") > clone
+    assert '"${STACK_DIR}/modules/mod-ollama-chat"' in phase1
+    assert '"DustinHendrickson/mod-ollama-chat"' in phase1
+    assert '"main"' in phase1[clone:clone + 120]
+    assert "    ls modules/mod-ollama-chat/ | head -10\n" in phase1
+
+
+def test_phase_3_1_seeds_the_mod_ollama_chat_conf():
+    phase31 = INSTALL[INSTALL.index('should_run_phase "3.1"'):INSTALL.index('mark_phase_complete "3.1"')]
+    assert re.search(r'required_templates=\([^)]*"mod_ollama_chat\.conf\.dist"', phase31)
+    find = re.search(r"done < <\(find ([^\n]*)\\", phase31).group(1).split()
+    assert find == ["modules/mod-playerbots", "modules/mod-ah-bot-plus", "modules/mod-individual-progression",
+                    "modules/mod-ollama-chat"]
+    assert 'echo "  modules/mod-ollama-chat/**/conf/*.conf.dist"' in phase31
+    assert "ls configs/modules/mod_ollama_chat.conf.dist" in phase31
+    assert "ls configs/modules/mod_ollama_chat.conf\n" in phase31
+
+
+def test_adopt_requires_all_four_modules():
+    adopt = INSTALL[INSTALL.index("VERIFY 2.3: Playerbots custom SQL cleanup") - 3000:
+                    INSTALL.index("VERIFY 2.3: Playerbots custom SQL cleanup")]
+    for module in ("mod-playerbots", "mod-ah-bot-plus", "mod-individual-progression", "mod-ollama-chat"):
+        assert f'[ -d "$STACK_DIR/modules/{module}" ]' in adopt, module
+    assert "All four modules present" in adopt
 
 
 def test_no_pre_rename_playerbots_names_remain():

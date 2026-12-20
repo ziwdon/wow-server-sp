@@ -20,11 +20,13 @@ REAL_CURRENT_STACK_REVISIONS = actions.current_stack_revisions
 
 TEST_REVS = {"core": "a" * 40, "mod-playerbots": "b" * 40, "mod-ah-bot-plus": "c" * 40,
              "mod-individual-progression": "d" * 40}
+# What current_stack_revisions reports for a four-repo stack (no modules/mod-ollama-chat).
+TEST_STACK_REVS = {**TEST_REVS, "mod-ollama-chat": "absent"}
 
 
 @pytest.fixture(autouse=True)
 def _matching_stack_revisions(monkeypatch):
-    monkeypatch.setattr(actions, "current_stack_revisions", lambda ac_stack: dict(TEST_REVS))
+    monkeypatch.setattr(actions, "current_stack_revisions", lambda ac_stack: dict(TEST_STACK_REVS))
 
 INT_ENTRY = KeyEntry(
     key="AiPlayerbot.MinRandomBots",
@@ -896,7 +898,7 @@ def test_v2_create_statement_extraction_does_not_read_the_entire_dump(tmp_path):
 
 
 def test_revision_mismatch_accepts_identical_revisions():
-    assert actions.revision_mismatch({"git_revisions": dict(TEST_REVS)}, dict(TEST_REVS)) is None
+    assert actions.revision_mismatch({"git_revisions": dict(TEST_REVS)}, dict(TEST_STACK_REVS)) is None
 
 
 @pytest.mark.parametrize("archived, current", [
@@ -966,4 +968,72 @@ def test_current_stack_revisions_reads_real_checkouts_and_ignores_dirs_without_t
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_current_stack_revisions_is_unknown_for_a_repo_without_commits(tmp_path):
     _git(tmp_path, "init", "-q")
-    assert set(REAL_CURRENT_STACK_REVISIONS(tmp_path).values()) == {"unknown"}
+    revs = REAL_CURRENT_STACK_REVISIONS(tmp_path)
+    assert revs.pop("mod-ollama-chat") == "absent"
+    assert set(revs.values()) == {"unknown"}
+
+
+OC = "mod-ollama-chat"
+OC_REV = "5" * 40
+
+
+def test_revision_mismatch_matches_mod_ollama_chat_absent_on_both_sides():
+    assert actions.revision_mismatch({"git_revisions": dict(TEST_REVS)}, {**TEST_REVS, OC: "absent"}) is None
+
+
+def test_revision_mismatch_matches_mod_ollama_chat_at_the_same_revision():
+    assert actions.revision_mismatch({"git_revisions": {**TEST_REVS, OC: OC_REV}}, {**TEST_REVS, OC: OC_REV}) is None
+
+
+@pytest.mark.parametrize("archived, current, expected", [
+    ({**TEST_REVS, OC: OC_REV}, {**TEST_REVS, OC: "absent"}, "the server does not have it"),
+    (TEST_REVS, {**TEST_REVS, OC: OC_REV}, "the server has it installed"),
+    (TEST_REVS, {**TEST_REVS, OC: "unknown"}, "the server has it installed"),
+    ({**TEST_REVS, OC: "e" * 40}, {**TEST_REVS, OC: OC_REV}, f"different {OC} revision"),
+    ({**TEST_REVS, OC: "unknown"}, {**TEST_REVS, OC: OC_REV}, f"cannot confirm the {OC} revision"),
+    ({**TEST_REVS, OC: OC_REV}, {**TEST_REVS, OC: "unknown"}, f"cannot confirm the {OC} revision"),
+    ({**TEST_REVS, OC: "unknown"}, {**TEST_REVS, OC: "absent"}, "the server does not have it"),
+])
+def test_revision_mismatch_refuses_mod_ollama_chat_on_one_side_only_or_unknown(archived, current, expected):
+    message = actions.revision_mismatch({"git_revisions": archived}, current)
+    assert message is not None and expected in message
+    assert "scripts/restore-azerothcore.sh" in message
+
+
+def test_revision_mismatch_still_requires_the_four_core_repos():
+    # The optional rule is for mod-ollama-chat only: a required module absent from both still fails closed.
+    archived = {k: v for k, v in TEST_REVS.items() if k != "mod-playerbots"}
+    assert "cannot confirm the mod-playerbots revision" in actions.revision_mismatch(
+        {"git_revisions": archived}, {**TEST_REVS, "mod-playerbots": "unknown", OC: "absent"})
+
+
+def test_current_stack_revisions_reports_absent_only_for_a_missing_optional_dir(tmp_path):
+    revs = REAL_CURRENT_STACK_REVISIONS(tmp_path)
+    assert revs[OC] == "absent"
+    assert revs["mod-playerbots"] == "unknown"
+    (tmp_path / "modules" / OC).mkdir(parents=True)
+    assert REAL_CURRENT_STACK_REVISIONS(tmp_path)[OC] == "unknown"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_current_stack_revisions_reads_a_mod_ollama_chat_checkout(tmp_path):
+    repo = tmp_path / "modules" / OC
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-q")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "oc")
+    assert REAL_CURRENT_STACK_REVISIONS(tmp_path)[OC] == _git(repo, "rev-parse", "HEAD")
+
+
+@patch("app.services.actions.run_stop")
+def test_run_restore_refuses_an_archive_with_mod_ollama_chat_on_a_four_repo_stack(mock_stop, tmp_path, monkeypatch):
+    monkeypatch.setenv("AC_STACK_DIR", str(tmp_path))
+    monkeypatch.setattr(actions, "current_stack_revisions", lambda ac_stack: {**TEST_REVS, OC: "absent"})
+    manifest = json.dumps({
+        "format_version": 2, "databases": list(KNOWN_DBS), "skipped_databases": [],
+        "dump_layout": "single-multi-database", "git_revisions": {**TEST_REVS, OC: OC_REV},
+    }).encode()
+    _make_v2_archive(tmp_path / "backups", "azerothcore-backup-manual-x.tar.gz", manifest=manifest)
+    progress = []
+    result = actions.run_restore("azerothcore-backup-manual-x.tar.gz", on_progress=lambda *a: progress.append(a))
+    assert result == ActionResult.ERROR
+    mock_stop.assert_not_called()

@@ -26,7 +26,7 @@ from pathlib import Path
 import yaml
 
 from app.services.config_index import KeyEntry, validate_value
-from app.services.config_policy import BLOCKED_KEYS
+from app.services.config_policy import BLOCKED_KEYS, SECRET_ENV_VARS
 from app.services.env_var import config_key_to_ac_env_var
 
 SERVICE = "ac-worldserver"
@@ -126,7 +126,14 @@ class AdminCompose:
     def write_env(self, env: dict[str, str]) -> None:
         """In-place write -- see module docstring for why rename is unsafe.
         Callers must `snapshot()` first; a torn write is recoverable
-        only via that snapshot."""
+        only via that snapshot.
+
+        A credential env var (the AI chat key) is never written: it belongs in
+        the AC stack's secrets/ollama-chat.env, not in a file that backups,
+        snapshots and restores carry."""
+        secrets = sorted(SECRET_ENV_VARS & set(env))
+        if secrets:
+            raise ValueError(f"refusing to write credential env vars to admin.yml: {secrets}")
         data = self._load()
         # Sort for stable diffs.
         data["services"][SERVICE]["environment"] = {

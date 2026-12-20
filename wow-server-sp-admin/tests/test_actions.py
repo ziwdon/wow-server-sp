@@ -160,6 +160,7 @@ def test_ac_compose_base_args_translates_host_mount_and_compose_env(
     ]
     assert extra_env == {
         "DOCKER_AC_ENV_FILE": str(ac_stack / "conf/dist/env.ac"),
+        "OLLAMA_CHAT_ENV_FILE": str(ac_stack / "secrets/ollama-chat.env"),
     }
 
 
@@ -182,6 +183,7 @@ def test_ac_compose_base_args_falls_back_when_inspection_or_env_is_unavailable(
     ]
     assert extra_env == {
         "DOCKER_AC_ENV_FILE": str(ac_stack / "conf/dist/env.ac"),
+        "OLLAMA_CHAT_ENV_FILE": str(ac_stack / "secrets/ollama-chat.env"),
     }
 
 

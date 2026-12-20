@@ -1,0 +1,164 @@
+diff --git a/src/mod-ollama-chat_api.cpp b/src/mod-ollama-chat_api.cpp
+index b5288d8..c65500b 100644
+--- a/src/mod-ollama-chat_api.cpp
++++ b/src/mod-ollama-chat_api.cpp
+@@ -12,6 +12,7 @@
+ #include <chrono>
+ #include <nlohmann/json.hpp>
+ #include <mutex>
++#include <set>
+ #include <sstream>
+ #include <thread>
+ #include <vector>
+@@ -38,6 +39,36 @@ namespace
+     std::atomic<bool> g_authFailureLogged{ false };
+     std::atomic<bool> g_rateLimitLogged{ false };
+ 
++    // Anthropic thinking (wow-server-sp local patch; see BuildAnthropicRequest).
++    // Learned per model, once per session, and forgotten on a config reload:
++    //  - models that refuse thinking {type: "disabled"} (e.g. Opus/Sonnet 5.5)
++    //  - models that refuse {type: "adaptive"} (Claude older than 4.6); they
++    //    take a fixed {type: "enabled", budget_tokens} budget instead
++    std::mutex g_anthropicThinkMutex;
++    std::set<std::string> g_disableRejectedModels;
++    std::set<std::string> g_adaptiveRejectedModels;
++
++    bool AnthropicModelIn(const std::set<std::string>& models, const std::string& model)
++    {
++        std::lock_guard<std::mutex> lock(g_anthropicThinkMutex);
++        return models.count(model) > 0;
++    }
++
++    // True the first time `model` is added (the caller then logs and retries).
++    bool AnthropicNoteModel(std::set<std::string>& models, const std::string& model)
++    {
++        std::lock_guard<std::mutex> lock(g_anthropicThinkMutex);
++        return models.insert(model).second;
++    }
++
++    // Thinking is to be switched off: ThinkMode = off, or the latency guard
++    // turned think off for this session.
++    bool AnthropicThinkingOff()
++    {
++        return static_cast<OllamaThinkPolicy>(g_ThinkModePolicy) == OllamaThinkPolicy::Off ||
++               OllamaCapability_ThinkDisabledByLatency();
++    }
++
+     // 429 is the universal "slow down"; 503 is a busy upstream; 529 is
+     // Anthropic's "overloaded". All are worth one short wait and a retry.
+     bool IsRateLimited(int status)
+@@ -244,11 +275,19 @@ namespace
+         uint32_t maxTokens = cfg.numPredict > 0 ? cfg.numPredict : kDefaultMaxTokens;
+         uint32_t budget    = 0;
+ 
++        // Current Claude models think whenever the request has no "thinking"
++        // field, and that reasoning is spent from the same max_tokens as the
++        // answer. So thinking that is not wanted is turned off explicitly, and
++        // a request that may think (wanted, ThinkMode = auto, or a model that
++        // refuses "disabled") gets the thinking budget added to max_tokens.
++        const bool sendDisabled = !think.wanted && AnthropicThinkingOff() &&
++                                  !AnthropicModelIn(g_disableRejectedModels, cfg.model);
++
+         if (think.wanted)
+-        {
+-            budget     = std::max(kMinThinkingBudget, reasoningReserve);
+-            maxTokens += budget;   // max_tokens must exceed budget_tokens
+-        }
++            budget = std::max(kMinThinkingBudget, reasoningReserve);
++        else if (!sendDisabled)
++            budget = kMinThinkingBudget + reasoningReserve;   // the reserve still adds room
++        maxTokens += budget;   // max_tokens must exceed budget_tokens
+ 
+         nlohmann::json request = {
+             { "model",      cfg.model },
+@@ -270,10 +309,21 @@ namespace
+ 
+         if (think.wanted)
+         {
+-            request["thinking"] = { { "type", "enabled" }, { "budget_tokens", budget } };
++            // Claude 4.6 and later take adaptive thinking and reject a fixed
++            // budget with HTTP 400; older models are the other way round
++            // (learned per model, see the retry in QueryOllama). A model that
++            // cannot think at all is handled by the IsThinkRejection self-heal.
++            if (AnthropicModelIn(g_adaptiveRejectedModels, cfg.model))
++                request["thinking"] = { { "type", "enabled" }, { "budget_tokens", budget } };
++            else
++                request["thinking"] = { { "type", "adaptive" } };
+         }
+         else
+         {
++            // No field (ThinkMode = auto, or a model that refuses "disabled"):
++            // the model's own default, with the headroom added above.
++            if (sendDisabled)
++                request["thinking"] = { { "type", "disabled" } };
+             request["temperature"] = cfg.temperature;
+             if (cfg.topK >= 0)
+                 request["top_k"] = cfg.topK;
+@@ -582,6 +632,11 @@ void OllamaConfig_Publish()
+     g_samplingLogged.store(false);
+     g_authFailureLogged.store(false);
+     g_rateLimitLogged.store(false);
++    {
++        std::lock_guard<std::mutex> thinkLock(g_anthropicThinkMutex);
++        g_disableRejectedModels.clear();
++        g_adaptiveRejectedModels.clear();
++    }
+ 
+     std::lock_guard<std::mutex> lock(g_settingsMutex);
+     g_settings = std::move(next);
+@@ -708,6 +763,15 @@ OllamaApiResult QueryOllama(const std::string& prompt, OllamaRequestKind kind)
+ 
+     auto perform = [&](OllamaThinkRequest& req, uint32_t budget)
+     {
++        // What this attempt sends for Anthropic thinking, decided before it goes
++        // out: a concurrent request may learn the model's rejection meanwhile,
++        // and this one must still retry its own rejected shape.
++        const bool anthropic    = cfg.provider == OllamaProvider::Anthropic;
++        const bool sentAdaptive = anthropic && req.wanted &&
++                                  !AnthropicModelIn(g_adaptiveRejectedModels, cfg.model);
++        const bool sentDisabled = anthropic && !req.wanted && AnthropicThinkingOff() &&
++                                  !AnthropicModelIn(g_disableRejectedModels, cfg.model);
++
+         OllamaApiResult r = performWithBackoff(req, budget);
+ 
+         // OpenAI-format parameter rejections. Each is learned once per
+@@ -744,10 +808,38 @@ OllamaApiResult QueryOllama(const std::string& prompt, OllamaRequestKind kind)
+             }
+         }
+ 
++        // Anthropic thinking rejections, learned once per model (local patch).
++        if (!r.ok && anthropic && r.status == 400)
++        {
++            const std::string lower = ToLower(r.error);
++
++            if (sentAdaptive && lower.find("adaptive") != std::string::npos)
++            {
++                if (AnthropicNoteModel(g_adaptiveRejectedModels, cfg.model))
++                    LOG_INFO("module.ollamachat",
++                             "[Ollama Chat] Model '{}' does not take adaptive thinking; using a "
++                             "fixed thinking budget for it for the rest of this session.", cfg.model);
++                r = PerformOnce(cfg, prompt, req, budget);
++            }
++            else if (sentDisabled &&
++                     (lower.find("thinking") != std::string::npos ||
++                      lower.find("disabled") != std::string::npos))
++            {
++                if (AnthropicNoteModel(g_disableRejectedModels, cfg.model))
++                    LOG_INFO("module.ollamachat",
++                             "[Ollama Chat] Model '{}' does not allow thinking to be turned off; sending "
++                             "its requests without the thinking field (max_tokens widened by the "
++                             "thinking budget) for the rest of this session. Raise "
++                             "OllamaChat.NumPredict if its replies come back empty.", cfg.model);
++                r = PerformOnce(cfg, prompt, req, budget);
++            }
++        }
++
+         // Ollama would not take a string reasoning level. Drop to the boolean
+         // form, remember it for this model, and answer rather than lose this
+         // request.
+-        if (!r.ok && !req.level.empty() && r.status >= 400 && r.status < 500)
++        if (!r.ok && cfg.provider == OllamaProvider::Ollama &&   // local patch: Ollama-only field
++            !req.level.empty() && r.status >= 400 && r.status < 500)
+         {
+             OllamaCapability_NoteEffortLevelRejected();
+             req.level.clear();

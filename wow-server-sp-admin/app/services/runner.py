@@ -22,6 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from app.services.actions import ActionResult
+from app.services.config_policy import redact_secrets
 
 
 def _utcnow() -> dt.datetime:
@@ -148,6 +149,10 @@ class ActionRunner:
             # and broadcast separately, a late subscribe() could replay
             # the just-appended step AND receive the queued broadcast,
             # duplicating the event.
+            # Every message is redacted here, once, before it is stored or sent:
+            # an action may pass on command output (compose stderr) that quotes
+            # the AI chat key (config_policy.redact_secrets).
+            msg = redact_secrets(msg)
             record.steps.append((timestamp, step, msg))
             record._broadcast(("progress", timestamp, step, msg))
 

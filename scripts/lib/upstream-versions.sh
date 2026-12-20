@@ -15,6 +15,7 @@ UPSTREAM_VERSION_KEYS=(
     MOD_PLAYERBOTS_REPO MOD_PLAYERBOTS_BRANCH MOD_PLAYERBOTS_REV
     MOD_AHBOT_REPO MOD_AHBOT_BRANCH MOD_AHBOT_REV
     MOD_IP_REPO MOD_IP_BRANCH MOD_IP_REV
+    MOD_OLLAMA_CHAT_REPO MOD_OLLAMA_CHAT_BRANCH MOD_OLLAMA_CHAT_REV
     CLIENT_DATA_VERSION
 )
 
@@ -49,7 +50,7 @@ load_upstream_versions() {
             return 1
         fi
     done
-    for key in AC_CORE_REV MOD_PLAYERBOTS_REV MOD_AHBOT_REV MOD_IP_REV; do
+    for key in AC_CORE_REV MOD_PLAYERBOTS_REV MOD_AHBOT_REV MOD_IP_REV MOD_OLLAMA_CHAT_REV; do
         if ! [[ "${!key}" =~ ^[0-9a-f]{40}$ ]]; then
             echo "ERROR: $key must be a full 40-character commit SHA" >&2
             return 1
@@ -64,7 +65,8 @@ upstream_repo_specs() {
         "core|.|${AC_CORE_REPO}|${AC_CORE_BRANCH}|${AC_CORE_REV}" \
         "mod-playerbots|modules/mod-playerbots|${MOD_PLAYERBOTS_REPO}|${MOD_PLAYERBOTS_BRANCH}|${MOD_PLAYERBOTS_REV}" \
         "mod-ah-bot-plus|modules/mod-ah-bot-plus|${MOD_AHBOT_REPO}|${MOD_AHBOT_BRANCH}|${MOD_AHBOT_REV}" \
-        "mod-individual-progression|modules/mod-individual-progression|${MOD_IP_REPO}|${MOD_IP_BRANCH}|${MOD_IP_REV}"
+        "mod-individual-progression|modules/mod-individual-progression|${MOD_IP_REPO}|${MOD_IP_BRANCH}|${MOD_IP_REV}" \
+        "mod-ollama-chat|modules/mod-ollama-chat|${MOD_OLLAMA_CHAT_REPO}|${MOD_OLLAMA_CHAT_BRANCH}|${MOD_OLLAMA_CHAT_REV}"
 }
 
 # checkout_pinned_rev DIR URL BRANCH REV — make DIR's BRANCH point at REV and

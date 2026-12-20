@@ -128,6 +128,24 @@ log() {
     echo "[$(date '+%F %T')] $*"
 }
 
+# redact_secrets / with_redacted_stderr: verbatim copies of scripts/lib/ai-chat.sh
+# (this script runs without lib/; test_ai_chat_settings.py keeps them equal).
+# Compose parses ac-worldserver's optional env_file secrets/ollama-chat.env
+# for every command of the stack and, on a line it cannot parse, quotes the
+# value (the AI chat key) in its error: every compose stderr goes through
+# redact_secrets.
+redact_secrets() {
+    sed -u -E \
+        -e 's/sk-an[t]-[A-Za-z0-9_-]+/[redacted]/g' \
+        -e 's/(unterminated quoted value).*/\1 [redacted]/' \
+        -e '/unterminated quoted value \[redacted\]$/!s/(ollama-chat\.env: line [0-9]+: ).*/\1[redacted]/' \
+        -e 's/(AC_OLLAMA_CHAT_API_KEY(_HEADER)?["'"'"']?[[:space:]]*[=:][[:space:]]*)[^<[:space:]].*/\1[redacted]/'
+}
+
+with_redacted_stderr() {
+    { "$@" 2>&1 1>&3 3>&- | redact_secrets >&2; return "${PIPESTATUS[0]}"; } 3>&1
+}
+
 # Bounded, symlink-free extraction: validates every member (count, name
 # safety, type, per-member and total expanded size) before writing anything,
 # then writes regular files/dirs only beneath $2 without following links.
@@ -423,7 +441,7 @@ stop_worldserver_for_restore() {
 recreate_and_verify_worldserver() {
     local started_at status elapsed=0
     log "Recreating ${WORLD_CONTAINER} from the restored Compose configuration..."
-    if ! (cd "${STACK_DIR}" && docker compose up -d --force-recreate --no-deps "${WORLD_CONTAINER}"); then
+    if ! (cd "${STACK_DIR}" && with_redacted_stderr docker compose up -d --force-recreate --no-deps "${WORLD_CONTAINER}"); then
         echo "ERROR: Could not recreate ${WORLD_CONTAINER} from restored Compose files." >&2
         return 1
     fi
@@ -483,11 +501,25 @@ dirs = {
     "mod-playerbots": "modules/mod-playerbots",
     "mod-ah-bot-plus": "modules/mod-ah-bot-plus",
     "mod-individual-progression": "modules/mod-individual-progression",
+    "mod-ollama-chat": "modules/mod-ollama-chat",
 }
+# Modules a stack may not have yet (added by a later upgrade cutover; backup.sh
+# omits them when absent): "absent from the manifest and absent on disk" is a
+# match, absent on one side only is a mismatch, and unknown still fails closed.
+optional = {"mod-ollama-chat"}
 archived = manifest.get("git_revisions") or {}
 problems = []
 for key, rel in dirs.items():
     repo = f"{stack}/{rel}"
+    if key in optional:
+        in_archive = key in archived
+        on_disk = os.path.lexists(repo)
+        if not in_archive and not on_disk:
+            continue
+        if not in_archive or not on_disk:
+            shown_archive = (archived.get(key) or "unknown")[:12] if in_archive else "absent"
+            problems.append(f"{key}: archive {shown_archive} / stack {'present' if on_disk else 'absent'}")
+            continue
     current = "unknown"
     # Only a checkout with its own .git (file or dir) counts: git would
     # otherwise walk up and report a parent repo's HEAD for a plain directory.
@@ -659,3 +691,12 @@ fi
 recreate_and_verify_worldserver
 
 log "Restore complete."
+# Archives never hold the AI chat key (secrets/ollama-chat.env, written by the
+# owner): on a fresh machine chat replies fail until it is re-created. A note,
+# never a failure; the file is only tested for existence, never read.
+if { grep -qF '"mod-ollama-chat"' "${STAGE}/manifest.json" 2>/dev/null || [ -d "${STACK_DIR}/modules/mod-ollama-chat" ]; } \
+    && [ ! -f "${STACK_DIR}/secrets/ollama-chat.env" ]; then
+    log "NOTE: AI chat key file missing: create secrets/ollama-chat.env (mode 600) before enabling chat"
+    log "      (${STACK_DIR}/secrets/ollama-chat.env, one line AC_OLLAMA_CHAT_API_KEY=<key>, dir mode 700;"
+    log "      backups never contain it). Then recreate the world server (admin Restart, or Apply in Settings)."
+fi

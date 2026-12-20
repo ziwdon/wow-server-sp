@@ -55,6 +55,24 @@ WORLD_INIT_TIMEOUT="${WORLD_INIT_TIMEOUT:-300}"
 
 trap 'echo "" >&2; echo "Redeploy FAILED at line ${LINENO}." >&2' ERR
 
+# redact_secrets / with_redacted_stderr: verbatim copies of scripts/lib/ai-chat.sh
+# (this script runs without lib/; test_ai_chat_settings.py keeps them equal).
+# Compose parses ac-worldserver's optional env_file secrets/ollama-chat.env
+# for every command of the stack and, on a line it cannot parse, quotes the
+# value (the AI chat key) in its error: every compose stderr goes through
+# redact_secrets.
+redact_secrets() {
+    sed -u -E \
+        -e 's/sk-an[t]-[A-Za-z0-9_-]+/[redacted]/g' \
+        -e 's/(unterminated quoted value).*/\1 [redacted]/' \
+        -e '/unterminated quoted value \[redacted\]$/!s/(ollama-chat\.env: line [0-9]+: ).*/\1[redacted]/' \
+        -e 's/(AC_OLLAMA_CHAT_API_KEY(_HEADER)?["'"'"']?[[:space:]]*[=:][[:space:]]*)[^<[:space:]].*/\1[redacted]/'
+}
+
+with_redacted_stderr() {
+    { "$@" 2>&1 1>&3 3>&- | redact_secrets >&2; return "${PIPESTATUS[0]}"; } 3>&1
+}
+
 # --- Preflight ------------------------------------------------------------
 if [ ! -d "$STACK_DIR" ]; then
     echo "ERROR: AC stack not found at $STACK_DIR." >&2
@@ -85,7 +103,7 @@ if [ "${SKIP_BUILD:-0}" = "1" ]; then
     echo "==> SKIP_BUILD=1 — using the existing image, not recompiling."
 else
     echo "==> Building $SERVICE from local source (first build 45-75 min; incremental much faster)..."
-    docker compose build "$SERVICE"
+    with_redacted_stderr docker compose build "$SERVICE"
 fi
 
 # --- 2. Graceful stop -----------------------------------------------------
@@ -95,14 +113,14 @@ fi
 # so we pass the timeout explicitly.
 if [ -n "$(docker compose ps -q "$SERVICE" 2>/dev/null)" ]; then
     echo "==> Gracefully stopping $SERVICE (up to ${STOP_TIMEOUT}s for saveall)..."
-    docker compose stop -t "$STOP_TIMEOUT" "$SERVICE"
+    with_redacted_stderr docker compose stop -t "$STOP_TIMEOUT" "$SERVICE"
 else
     echo "==> $SERVICE not currently running; skipping stop."
 fi
 
 # --- 3. Recreate with the freshly built image ----------------------------
 echo "==> Recreating $SERVICE..."
-docker compose up -d "$SERVICE"
+with_redacted_stderr docker compose up -d "$SERVICE"
 
 # --- 4. Verify ------------------------------------------------------------
 echo "==> Verifying..."
@@ -111,7 +129,7 @@ status="$(docker inspect -f '{{.State.Status}}' "$SERVICE" 2>/dev/null || echo m
 echo "    container status: $status"
 if [ "$status" != "running" ]; then
     echo "ERROR: $SERVICE is not running after redeploy." >&2
-    docker compose logs --tail 50 "$SERVICE" || true
+    with_redacted_stderr docker compose logs --tail 50 "$SERVICE" || true
     exit 1
 fi
 
@@ -132,7 +150,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     status="$(docker inspect -f '{{.State.Status}}' "$SERVICE" 2>/dev/null || echo missing)"
     if [ "$status" != "running" ]; then
         echo "ERROR: $SERVICE entered state '$status' before initialization completed." >&2
-        docker compose logs --tail 50 "$SERVICE" || true
+        with_redacted_stderr docker compose logs --tail 50 "$SERVICE" || true
         exit 1
     fi
     # Process substitution, not a pipe: with pipefail, grep -q closing the pipe

@@ -49,12 +49,11 @@ def _installer_fixture(tmp_path: Path) -> Path:
     checkpoint = '    mark_phase_complete "pause-2" "GM + AHBOT accounts created"\n'
     assert checkpoint in source
     source = source.replace(checkpoint, checkpoint + "    clean_exit 0\n", 1)
-    # The installer sources lib/upstream-versions.sh relative to itself, so the
-    # copied fixture needs the library beside it (plumbing only).
+    # The installer sources lib/*.sh relative to itself, so the
+    # copied fixture needs the libraries beside it (plumbing only).
     (tmp_path / "lib").mkdir(exist_ok=True)
-    (tmp_path / "lib" / "upstream-versions.sh").write_text(
-        (SCRIPTS_DIR / "lib" / "upstream-versions.sh").read_text()
-    )
+    for lib in (SCRIPTS_DIR / "lib").glob("*.sh"):
+        (tmp_path / "lib" / lib.name).write_text(lib.read_text())
     fixture = tmp_path / "install-azerothcore.sh"
     _write_executable(fixture, source)
     return fixture

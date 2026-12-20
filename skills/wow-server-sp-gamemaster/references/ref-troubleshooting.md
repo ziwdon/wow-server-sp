@@ -7,7 +7,7 @@ All runtime logs are written to `/opt/stacks/azerothcore/logs/` on the host (bin
 | File | Purpose | Notes |
 |------|---------|-------|
 | `Errors.log` | Runtime errors only | Mode `w` (truncated on each boot). **0 bytes = clean.** Authoritative signal. |
-| `Server.log` | Boot / init output | Mode `w` (truncated on each boot). Quiet after `WORLD: World Initialized`. |
+| `Server.log` | Boot / init output | Mode `w` (truncated on each boot). Quiet after `WORLD: World Initialized`. AI chat failures (`[Ollama Chat] …`) go here and to the console only, never to `Errors.log` (see `ref-ai-chat.md`). |
 | `Playerbots.log` | Bot activity | Mode `w` (truncated on each boot). Chatty; see benign-noise section below. |
 | `backup.log` | Nightly cron backup output | Appended by cron (`>>`); grows over time. |
 | `install-<unix-ts>.log` | Full install transcript | Written to `/tmp/` first; relocated here once the dir exists. |
@@ -16,6 +16,8 @@ Live stdout (not written to any file on disk):
 - `docker logs ac-worldserver` — worldserver stdout; authoritative for the bot stats block
 - `docker logs ac-authserver` — authserver connection events
 - `docker logs ac-database` — MySQL startup and errors
+
+`docker logs` is capped at 10 × 100 MB per AC container (json-file `max-size: "100m"`, `max-file: "10"`), so on a long-running server the boot lines rotate away; read `Server.log` for the current boot instead.
 
 ## Triage Order
 
@@ -90,6 +92,7 @@ Live stdout (not written to any file on disk):
 ### Errors.log
 - `Table \`graveyard_zone\` incomplete: Zone <id> Team <0|1> does not have a linked graveyard` — an upstream **data gap**, functionally benign (the server falls back to the default graveyard). Triggered by playerbot deaths in zones AzerothCore ships no graveyard for, so it surfaces only after hours of uptime. Does break the "0 bytes = clean" signal. See **"`graveyard_zone` incomplete errors"** under Common Issues for the root cause and the exact fix SQL.
 - `Pool Id <id> is empty (has no creatures, no gameobjects, no quests and no valid child pools). The pool will not be spawned.` — a leftover from **mod-individual-progression**, functionally benign: a spawn pool with no members simply never spawns. On this server exactly one line, pool 1072 ("Mirelow", creature 14424, a rare spawn): AzerothCore ships it with 22 spawn points, and the module's `zone_wetlands.sql` replaces them with one waypoint-patrolling Mirelow (guid 91113) but forgets to delete the now-empty `pool_template` row. Mirelow still spawns and patrols normally. Cores since the 2026-10-27 upgrade (azerothcore-wotlk #27026) log it once at startup. Like the graveyard line it breaks the "0 bytes = clean" signal, and `verify-azerothcore.sh` Check 16 allow-lists it (INFO, not FAIL) when it is the only content; any other line in `Errors.log` still fails the check. No fix needed (the proper fix, `DELETE FROM pool_template WHERE entry = 1072;`, belongs in the module). Only pool 1072 is on the known-harmless list; a *different* pool id shows red on the dashboard and FAILs Check 16 — check it: `SELECT * FROM pool_template WHERE entry = <id>` and its `pool_creature`/`pool_gameobject` members.
+- **Skettis "does not exist" lines (about 120 per start, `creature_addon` / `smart_scripts` / `game_event_creature` rows for missing Skettis creatures) — fixed, should not appear.** Core updates `2026_11_21_01.sql` (Skettis rebuild) and `2026_12_08_02.sql` re-insert rows for creatures mod-individual-progression's `zone_terokkar_forest.sql` removed. The local patch `scripts/patches/mod-individual-progression/0001-remove-skettis-orphan-rows-after-core-updates.patch` adds `data/sql/world/base/zz_local_skettis_orphan_cleanup.sql`, which DBUpdater runs after the core updates and which deletes only those rows whose creature is absent. These lines are **not** on the known-harmless list (Check 16 FAILs on them). If they appear: check that the patch is applied (`./scripts/apply-local-patches.sh /opt/stacks/azerothcore --check`, verifier Check 24); new guids after a later core update mean the patch's guid lists need extending.
 - `SmartScript::ProcessAction: SMART_ACTION_TALK: ... using non-existent Text id <g> for talker <entry>, ignored` — an upstream **SmartAI data quirk**: a creature's own "say line" targets `ACTION_INVOKER` (target type 7) instead of `SELF`. Functionally benign — only the cosmetic emote is skipped; any other action on the same event (e.g. the enrage cast) still fires. Surfaces when a **playerbot guardian summon** (Spirit Wolf, Shadowfiend, Mirror Image, …) is the action invoker, because the engine then treats *it* as the talker and it has no matching `creature_text`. Does break the "0 bytes = clean" signal. See **"SMART_ACTION_TALK non-existent Text id"** under Common Issues for the root cause and the per-entry fix SQL. The confirmed entry 16878 line (Shattered Hand Berserker, Text id 0, any talker) is on the known-harmless list: the dashboard marks it KNOWN and `verify-azerothcore.sh` Check 16 reports INFO. Any *other* `SMART_ACTION_TALK` line still shows red / FAILs until it is checked and fixed.
 
 ---
@@ -300,6 +303,12 @@ docker exec -i ac-database mysql -uroot -p"$DOCKER_DB_ROOT_PASSWORD" \
 
 InnoDB is crash-safe — actual corruption is rare. The main risk is a few seconds of in-flight character saves lost (data loss, not corruption). If containers are not up, press **Start** in the admin app (it also brings up a database or login server that is down), or `cd /opt/stacks/azerothcore && docker compose up -d ac-database ac-authserver ac-worldserver`
 
+### AI chat: bots silent or the dashboard AI Chat card is amber/red
+AI chat failures never land in `Errors.log`, so the Errors bar and Check 16 stay green. Look at the dashboard **AI Chat** card (or the `[INFO] AI chat: …` line of `verify-azerothcore.sh` Check 28) and `grep -a '\[Ollama Chat\]' /opt/stacks/azerothcore/logs/Server.log | tail -20`. The eight reasons (`key rejected`, `spend limit or rate limit`, `Anthropic unavailable`, `request rejected`, `no HTTPS support in this build`, `network error`, `no answer (all thinking)`, `other`) and what to do for each: `ref-ai-chat.md`. A root-owned or unreadable `secrets/ollama-chat.env` makes **every** `docker compose` command of the stack fail: it must be mode 600 and owned by the install user.
+
+### Docker log cap missing (Check 27 FAIL)
+Check 27 requires each running `ac-worldserver`/`ac-authserver`/`ac-database` to have `json-file 100m 10` logging (`docker inspect` `LogConfig`). A FAIL means the container was created before the cap was added, or the override lacks the `logging:` block (an `--adopt` install keeps its old override). Add the block under each service in `docker-compose.override.yml` (the upgrade cutover does this with `ensure-override-blocks.sh --logging`), then recreate: `cd /opt/stacks/azerothcore && docker compose up -d <service>`. A stopped container is skipped (INFO). The admin's own container is checked the same way by `verify-azerothcore-admin.sh` step 2b.
+
 ### Containers not running
 An `ac-worldserver` that is down after a reboot, power cut or Docker restart is **by design**: the boot unit (`azerothcore.service`) starts only `ac-database` and `ac-authserver`, and the world server has `restart: "no"`. Start it from the admin app (Dashboard → Start). Anything else missing:
 ```bash
@@ -388,7 +397,8 @@ tailscale ip -4
    ls /opt/stacks/azerothcore-admin/snapshots/
    cp /opt/stacks/azerothcore-admin/snapshots/admin.yml.bak.<ts> \
       /opt/stacks/azerothcore/docker-compose.admin.yml
-   docker restart ac-worldserver
+   # recreate, so the restored environment applies (a plain docker restart keeps the old env)
+   cd /opt/stacks/azerothcore && docker compose up -d ac-worldserver
    ```
 
 ### Install failed at a phase
@@ -431,8 +441,8 @@ docker exec -i ac-database mysql -uroot -p"$DOCKER_DB_ROOT_PASSWORD" \
     -e "SELECT table_schema, ROUND(SUM(data_length+index_length)/1024/1024,1) AS 'MB' \
         FROM information_schema.tables GROUP BY table_schema"
 
-# Check worldserver environment (verify AC_* are loaded):
-docker exec ac-worldserver env | grep AC_
+# Check worldserver environment (verify AC_* are loaded; the filter keeps the AI chat key out of the output):
+docker exec ac-worldserver env | grep '^AC_' | grep -v '^AC_OLLAMA_CHAT_API_KEY'
 
 # Number of online players:
 docker exec -i ac-database mysql -uroot -p"$DOCKER_DB_ROOT_PASSWORD" \
@@ -482,6 +492,7 @@ Search: Cannot open file dbc Spell.dbc Error 2
 | Playerbot behaviour, AI, commands | `mod-playerbots/mod-playerbots` |
 | Auction House Bot | `azerothcore/mod-ah-bot` |
 | Individual Progression | `ZhengPeiRu21/mod-individual-progression` |
+| AI bot chat (`[Ollama Chat]` lines) | `DustinHendrickson/mod-ollama-chat` |
 | Unclear | Start with `azerothcore/azerothcore-wotlk`, then broaden |
 
 ### Step 3: Search open AND closed issues

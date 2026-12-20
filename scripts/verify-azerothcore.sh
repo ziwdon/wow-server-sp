@@ -416,6 +416,47 @@ done
 # an older template) changes server behavior without any other warning.
 # ============================================================================
 OVERRIDE="${STACK_DIR}/docker-compose.override.yml"
+# AI bot chat (mod-ollama-chat): its installer lines are expected only on a
+# stack that has the module. One still at four repos (before the upgrade
+# cutover adds it, or rolled back from it) has none, and Check 24 already says
+# so ("not installed (run the upgrade cutover)").
+ai_chat_installed=0
+[ -d "${STACK_DIR}/modules/mod-ollama-chat" ] && ai_chat_installed=1
+AI_CHAT_OVERRIDE_EXPECTED=(
+    '      AC_OLLAMA_CHAT_ENABLE: "0"'
+    '      AC_OLLAMA_CHAT_PROVIDER: "anthropic"'
+    '      AC_OLLAMA_CHAT_URL: "https://api.anthropic.com/v1/messages"'
+    '      AC_OLLAMA_CHAT_MODEL: "claude-haiku-5-5"'
+    '      AC_OLLAMA_CHAT_TEMPERATURE: "1.0"'
+    '      AC_OLLAMA_CHAT_THINK_MODE: "off"'
+    '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL: "0"'
+    '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD: "0"'
+    '      AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES: "2"'
+    '      AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE: "20"'
+    '      AC_OLLAMA_CHAT_BUFF_ENABLE: "0"'
+    '      AC_PLAYERBOTS_ENABLE_BROADCASTS: "0"'
+    '      AC_PLAYERBOTS_RANDOM_BOT_TALK: "0"'
+    '      AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS: "0"'
+    '    env_file:'
+    "      - path: \"\${OLLAMA_CHAT_ENV_FILE:-./secrets/ollama-chat.env}\""
+    '        required: false'
+)
+AI_CHAT_MANAGED_VARS=(
+    AC_OLLAMA_CHAT_ENABLE
+    AC_OLLAMA_CHAT_PROVIDER
+    AC_OLLAMA_CHAT_URL
+    AC_OLLAMA_CHAT_MODEL
+    AC_OLLAMA_CHAT_TEMPERATURE
+    AC_OLLAMA_CHAT_THINK_MODE
+    AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL
+    AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD
+    AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES
+    AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE
+    AC_OLLAMA_CHAT_BUFF_ENABLE
+    AC_PLAYERBOTS_ENABLE_BROADCASTS
+    AC_PLAYERBOTS_RANDOM_BOT_TALK
+    AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS
+)
 if [ ! -f "$OVERRIDE" ]; then
     fail "docker-compose.override.yml missing at $OVERRIDE"
 else
@@ -451,6 +492,9 @@ else
         '      AC_RESPAWN_DYNAMIC_RATE_CREATURE: "10"'
         '      AC_RESPAWN_DYNAMIC_RATE_GAME_OBJECT: "20"'
     )
+    if [ "$ai_chat_installed" -eq 1 ]; then
+        OVERRIDE_EXPECTED+=("${AI_CHAT_OVERRIDE_EXPECTED[@]}")
+    fi
     missing_override=0
     for expected in "${OVERRIDE_EXPECTED[@]}"; do
         if ! grep -qFx "$expected" "$OVERRIDE"; then
@@ -680,6 +724,9 @@ if [ "${xp_present:-0}" -eq 12 ]; then
         AC_SKILL_GAIN_WEAPON
         AC_SKILL_GAIN_DEFENSE
     )
+fi
+if [ "$ai_chat_installed" -eq 1 ]; then
+    managed_vars+=("${AI_CHAT_MANAGED_VARS[@]}")
 fi
 
 # Declared here, not inside the branch below, so Check 23 can rely on them even
@@ -986,6 +1033,17 @@ if [ -f "${VERIFY_SCRIPT_DIR}/upstream-versions.env" ] && [ -f "${VERIFY_SCRIPT_
     source "${VERIFY_SCRIPT_DIR}/lib/upstream-versions.sh"
     if load_upstream_versions "${VERIFY_SCRIPT_DIR}/upstream-versions.env"; then
         while IFS='|' read -r label rel _url _branch rev <&3; do
+            # A module dir that does not exist at all is a module this tooling
+            # pins but the live stack has not got yet (mod-ollama-chat between
+            # deploying the five-repo tooling and the upgrade cutover).
+            if [ "$rel" != "." ] && [ ! -e "${STACK_DIR}/${rel}" ]; then
+                if [ "$label" = mod-ollama-chat ]; then
+                    fail "${label}: not installed (run the upgrade cutover)"
+                else
+                    fail "${label}: checkout ${STACK_DIR}/${rel} is missing"
+                fi
+                continue
+            fi
             head_rev="$(git -C "${STACK_DIR}/${rel}" -c safe.directory='*' rev-parse HEAD 2>/dev/null || echo unknown)"
             if [ "$head_rev" = "$rev" ]; then
                 ok "${label} at pinned revision ${rev:0:12}"
@@ -1078,6 +1136,286 @@ for c in ac-worldserver ac-authserver ac-database; do
         fail "$c log config is '${log_cfg}', expected 'json-file 100m 10' (add the logging block to docker-compose.override.yml, then recreate: docker compose up -d $c)"
     fi
 done
+
+# ============================================================================
+# Check 28 — AI chat status (informational)
+# mod-ollama-chat logs every failure to "module.ollamachat" at error level, which
+# this server routes to the console and Server.log only (Logger.module=4,Console
+# Server), never Errors.log — so Check 16 stays green while every bot is silent.
+# One INFO line, never FAIL: an outage at Anthropic must not fail a verify (the
+# admin redeploy rolls back when its verifier fails).
+# Kinds (first matching pattern decides): the five event kinds are one lost reply
+# each and are counted; the others accompany a "Generation failed" line of the
+# same request (credentials-rejected after it; http-post-failed,
+# http-client-exception and no-openssl before it) and only refine its reason —
+# the higher-priority one of AI_CHAT_REASONS wins.  Event patterns come first, so
+# "grep -c" over them counts exactly the event lines.  The reason of the last
+# event is judged from the last 8 matching lines with that adjacency rule.
+# Each entry is "key|ERE".  The table, the reasons and the classification are
+# shared with wow-server-sp-admin/app/services/ai_chat_status.py (the dashboard's
+# AI chat card); scripts/tests/test_ai_chat_patterns_parity.py keeps them equal.
+# The raw line is never printed (a provider message is untrusted text), the key
+# file is only tested with test -f (never read), and of the container env only
+# the AC_OLLAMA_CHAT_ENABLE line is read.
+# ============================================================================
+# >>> ai-chat-classifier
+AI_CHAT_FAILURE_PATTERNS=(
+    'generation-failed|\[Ollama Chat\] Generation failed \(model [^)]*, [0-9]+ms\): '
+    'reasoning-only|\[Ollama Chat\] Model .* returned [0-9]+ characters of reasoning and no answer\.'
+    'worker-exception|\[Ollama Chat\] Worker exception: '
+    'worker-unknown-exception|\[Ollama Chat\] Unknown worker exception\.'
+    'delivery-exception|\[Ollama Chat\] Delivery exception: '
+    'credentials-rejected|\[Ollama Chat\] The provider rejected the credentials \(HTTP [0-9]+\)'
+    'http-post-failed|\[Ollama Chat\] HTTP POST to [^ ]* failed: '
+    'http-client-exception|\[Ollama Chat\] HTTP client exception: '
+    'no-openssl|\[Ollama Chat\] HTTPS requested but the module was built without OpenSSL support\.'
+)
+AI_CHAT_REASONS=(
+    'key rejected'
+    'spend limit or rate limit'
+    'Anthropic unavailable'
+    'request rejected'
+    'no HTTPS support in this build'
+    'network error'
+    'no answer (all thinking)'
+    'other'
+)
+AI_CHAT_NO_OPENSSL_TEXT='HTTPS requested but the module was built without OpenSSL support'
+
+ai_chat_is_event() {
+    case "$1" in
+        generation-failed|reasoning-only|worker-exception|worker-unknown-exception|delivery-exception) return 0 ;;
+    esac
+    return 1
+}
+
+ai_chat_is_before() {
+    case "$1" in
+        http-post-failed|http-client-exception|no-openssl) return 0 ;;
+    esac
+    return 1
+}
+
+# Prints the kind of a line (first matching pattern); returns 1 when none matches.
+ai_chat_kind() {
+    local entry re
+    for entry in "${AI_CHAT_FAILURE_PATTERNS[@]}"; do
+        re="${entry#*|}"
+        if [[ $1 =~ $re ]]; then
+            printf '%s' "${entry%%|*}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# STATUS [ERROR_PART] — a 402, a 429 and a 400 whose provider message names a
+# usage limit or the credit balance (Anthropic's spend-cap answers) are all
+# "spend limit or rate limit". The message is only matched, never printed.
+ai_chat_status_reason() {
+    local s="$1" msg="${2:-}"
+    if [ "$s" -eq 401 ] || [ "$s" -eq 403 ]; then
+        printf '%s' 'key rejected'
+    elif [ "$s" -eq 402 ] || [ "$s" -eq 429 ]; then
+        printf '%s' 'spend limit or rate limit'
+    elif [ "$s" -eq 400 ] && { [[ ${msg,,} == *"usage limit"* ]] || [[ ${msg,,} == *"credit balance"* ]]; }; then
+        printf '%s' 'spend limit or rate limit'
+    elif [ "$s" -ge 500 ] && [ "$s" -le 599 ]; then
+        printf '%s' 'Anthropic unavailable'
+    elif [ "$s" -ge 400 ] && [ "$s" -le 499 ]; then
+        printf '%s' 'request rejected'
+    else
+        printf '%s' 'other'
+    fi
+}
+
+# Prints "reason|status" (status empty when unknown) for a line of kind $1.
+ai_chat_classify() {
+    local kind="$1" line="$2" err s
+    local re_gen='\[Ollama Chat\] Generation failed \(model [^)]*, [0-9]+ms\): (.*)$'
+    local re_http='^HTTP ([0-9]{3})(:|$)'
+    local re_cred='\[Ollama Chat\] The provider rejected the credentials \(HTTP ([0-9]{3})\)'
+    local re_post='\[Ollama Chat\] HTTP POST to [^ ]* failed: (.*)$'
+    case "$kind" in
+        generation-failed)
+            err=""
+            if [[ $line =~ $re_gen ]]; then err="${BASH_REMATCH[1]}"; fi
+            if [[ $err =~ $re_http ]]; then
+                s=$((10#${BASH_REMATCH[1]}))
+                printf '%s|%s' "$(ai_chat_status_reason "$s" "$err")" "$s"
+            elif [[ $err == "$AI_CHAT_NO_OPENSSL_TEXT"* ]]; then
+                printf '%s|' 'no HTTPS support in this build'
+            else
+                case "$err" in
+                    "Could not establish connection"|"Failed to bind IP address"|"Failed to read connection"|\
+                    "Failed to write connection"|"Maximum redirect count exceeded"|"Connection handling canceled"|\
+                    "SSL connection failed"|"SSL certificate loading failed"|"SSL server verification failed"|\
+                    "SSL server hostname verification failed"|"Unsupported HTTP multipart boundary characters"|\
+                    "Compression failed"|"Connection timed out"|"Proxy connection failed"|"Unknown"|"Invalid")
+                        printf '%s|' 'network error' ;;
+                    *) printf '%s|' 'other' ;;
+                esac
+            fi
+            ;;
+        credentials-rejected)
+            if [[ $line =~ $re_cred ]]; then
+                printf '%s|%s' 'key rejected' "$((10#${BASH_REMATCH[1]}))"
+            else
+                printf '%s|' 'key rejected'
+            fi
+            ;;
+        reasoning-only) printf '%s|' 'no answer (all thinking)' ;;
+        http-post-failed)
+            if [[ $line =~ $re_post ]] && [[ ${BASH_REMATCH[1]} == "$AI_CHAT_NO_OPENSSL_TEXT"* ]]; then
+                printf '%s|' 'no HTTPS support in this build'
+            else
+                printf '%s|' 'network error'
+            fi
+            ;;
+        no-openssl) printf '%s|' 'no HTTPS support in this build' ;;
+        *) printf '%s|' 'network error' ;;
+    esac
+}
+
+ai_chat_reason_index() {
+    local i
+    for i in "${!AI_CHAT_REASONS[@]}"; do
+        if [ "${AI_CHAT_REASONS[$i]}" = "$1" ]; then
+            printf '%s' "$i"
+            return 0
+        fi
+    done
+    printf '%s' "${#AI_CHAT_REASONS[@]}"
+}
+
+# An event's "reason|status" refined by an adjacent accompanying line's.
+ai_chat_combine() {
+    local ev_reason="${1%|*}" ev_status="${1##*|}" ex_reason="${2%|*}" ex_status="${2##*|}"
+    if [ "$(ai_chat_reason_index "$ex_reason")" -lt "$(ai_chat_reason_index "$ev_reason")" ]; then
+        printf '%s|%s' "$ex_reason" "${ex_status:-$ev_status}"
+    else
+        printf '%s|%s' "$ev_reason" "${ev_status:-$ex_status}"
+    fi
+}
+
+# Reads matching lines on stdin; prints "reason|status" of the last event, if any.
+ai_chat_last_event() {
+    local line kind cls prev_kind="" prev_cls="" last=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        kind="$(ai_chat_kind "$line")" || continue
+        cls="$(ai_chat_classify "$kind" "$line")"
+        if ai_chat_is_event "$kind"; then
+            last="$cls"
+            if ai_chat_is_before "$prev_kind"; then
+                last="$(ai_chat_combine "$last" "$prev_cls")"
+            fi
+        elif [ "$kind" = credentials-rejected ] && ai_chat_is_event "$prev_kind" && [ -n "$last" ]; then
+            last="$(ai_chat_combine "$last" "$cls")"
+        fi
+        prev_kind="$kind"
+        prev_cls="$cls"
+    done
+    if [ -n "$last" ]; then
+        printf '%s\n' "$last"
+    fi
+}
+# <<< ai-chat-classifier
+
+ai_chat_failures() {
+    if [ "$1" -eq 1 ]; then printf '1 failure'; else printf '%s failures' "$1"; fi
+}
+
+AI_CHAT_LOG="${STACK_DIR}/logs/Server.log"
+if [ ! -d "${STACK_DIR}/modules/mod-ollama-chat" ]; then
+    info "AI chat: not installed"
+else
+    ai_ws_status="$(docker inspect --format='{{.State.Status}}' ac-worldserver 2>/dev/null || echo missing)"
+    # Only the one line; the env also holds AC_OLLAMA_CHAT_API_KEY and is never echoed.
+    ai_enable_line="$(grep -a -m1 '^AC_OLLAMA_CHAT_ENABLE=' < <(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' ac-worldserver 2>/dev/null) || true)"
+    if [ -n "$ai_enable_line" ]; then
+        ai_enabled="${ai_enable_line#AC_OLLAMA_CHAT_ENABLE=}"
+    else
+        ai_enabled="$(sed -nE 's/^[[:space:]]*OllamaChat\.Enable[[:space:]]*=[[:space:]]*"?([0-9]+)"?[[:space:]]*$/\1/p' \
+            "${STACK_DIR}/configs/modules/mod_ollama_chat.conf" 2>/dev/null | tail -n 1)"
+    fi
+    unset ai_enable_line
+    if [ "$ai_ws_status" != "running" ]; then
+        info "AI chat: status unknown (world server not running)"
+    elif [ "${ai_enabled// /}" = "0" ]; then
+        info "AI chat: off"
+    elif [ ! -f "${STACK_DIR}/secrets/ollama-chat.env" ]; then
+        info "AI chat: on, key file missing"
+    elif [ ! -f "$AI_CHAT_LOG" ] || [ ! -r "$AI_CHAT_LOG" ]; then
+        info "AI chat: status unknown (Server.log unreadable)"
+    else
+        ai_all_args=()
+        ai_event_args=()
+        for ai_entry in "${AI_CHAT_FAILURE_PATTERNS[@]}"; do
+            ai_all_args+=(-e "${ai_entry#*|}")
+            if ai_chat_is_event "${ai_entry%%|*}"; then
+                ai_event_args+=(-e "${ai_entry#*|}")
+            fi
+        done
+        ai_n="$(grep -a -c -E "${ai_event_args[@]}" < "$AI_CHAT_LOG" 2>/dev/null || true)"
+        ai_n="${ai_n:-0}"
+        if ! [[ $ai_n =~ ^[0-9]+$ ]]; then
+            info "AI chat: status unknown (Server.log unreadable)"
+        elif [ "$ai_n" -eq 0 ]; then
+            info "AI chat: on, no failures this boot"
+        else
+            ai_last="$(grep -a -E "${ai_all_args[@]}" < "$AI_CHAT_LOG" 2>/dev/null | tail -n 8 | ai_chat_last_event)"
+            if [ -z "$ai_last" ]; then
+                # More than seven accompanying lines after the last event: judge it alone.
+                ai_last="$(grep -a -E "${ai_event_args[@]}" < "$AI_CHAT_LOG" 2>/dev/null | tail -n 1 | ai_chat_last_event)"
+            fi
+            ai_reason="${ai_last%|*}"
+            ai_status="${ai_last##*|}"
+            info "AI chat: on, $(ai_chat_failures "$ai_n") this boot, last: ${ai_reason:-other}${ai_status:+ (HTTP ${ai_status})}"
+        fi
+    fi
+    # The key file's permissions (test/stat) and line shape (lib/ai-chat.sh's
+    # ai_chat_key_file_shape_problems: counts and line numbers only, no line of
+    # it is ever printed). INFO like the line above. Compose reads it as this
+    # user for every stack command, so an unreadable or malformed one fails
+    # them all (the boot unit's too) and Compose quotes the value it cannot
+    # parse in its error: it must be the owner's, mode 600, in a mode-700
+    # secrets/ dir, and exactly one line AC_OLLAMA_CHAT_API_KEY=<key>.
+    ai_key_lib="${VERIFY_SCRIPT_DIR}/lib/ai-chat.sh"
+    if [ -f "$ai_key_lib" ]; then
+        # shellcheck disable=SC1090,SC1091
+        source "$ai_key_lib"
+    fi
+    ai_key="${STACK_DIR}/secrets/ollama-chat.env"
+    ai_dir_mode="$(stat -c %a "${STACK_DIR}/secrets" 2>/dev/null || echo missing)"
+    ai_me="$(id -un 2>/dev/null || echo "uid ${EUID}")"
+    if [ -f "$ai_key" ]; then
+        ai_key_notes=""
+        ai_key_mode="$(stat -c %a "$ai_key" 2>/dev/null || echo unknown)"
+        ai_key_uid="$(stat -c %u "$ai_key" 2>/dev/null || echo unknown)"
+        [ -r "$ai_key" ] || ai_key_notes+="; not readable by ${ai_me} (every docker compose command of the stack fails)"
+        [ "$ai_key_uid" = "$EUID" ] || ai_key_notes+="; owner uid ${ai_key_uid}, not ${ai_me} (uid ${EUID})"
+        [ "$ai_key_mode" = 600 ] || ai_key_notes+="; mode ${ai_key_mode} (want 600)"
+        [ "$ai_dir_mode" = 700 ] || ai_key_notes+="; secrets/ mode ${ai_dir_mode} (want 700)"
+        if [ -r "$ai_key" ]; then
+            if declare -F ai_chat_key_file_shape_problems >/dev/null; then
+                while IFS= read -r ai_key_problem; do
+                    [ -z "$ai_key_problem" ] || ai_key_notes+="; ${ai_key_problem#"$ai_key" }"
+                done < <(ai_chat_key_file_shape_problems "$ai_key")
+                unset ai_key_problem
+            else
+                ai_key_notes+="; line shape not checked (lib/ai-chat.sh not next to the verifier)"
+            fi
+        fi
+        if [ -z "$ai_key_notes" ]; then
+            info "AI chat key file: ok (mode 600, owner ${ai_me}, secrets/ 700, one key line)"
+        else
+            info "AI chat key file: needs attention: ${ai_key_notes#; }"
+        fi
+    elif [ "$ai_dir_mode" != missing ] && [ "$ai_dir_mode" != 700 ]; then
+        info "AI chat key file: absent; secrets/ mode ${ai_dir_mode} (want 700)"
+    fi
+fi
 
 echo ""
 echo "TOTAL: $TOTAL checks"

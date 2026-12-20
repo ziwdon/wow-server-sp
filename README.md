@@ -14,19 +14,20 @@ Clients connect over [Tailscale](https://tailscale.com) — a personal VPN that 
 - [`mod-playerbots`](https://github.com/liyunfan1223/mod-playerbots) — fill the world with AI players that level, quest, trade, and group
 - [`mod-ah-bot-plus`](https://github.com/ZhengPeiRu21/mod-ah-bot-plus) — keep the auction house stocked and buying
 - [`mod-individual-progression`](https://github.com/ZhengPeiRu21/mod-individual-progression) — per-character expansion gating (Vanilla → TBC → WotLK)
+- [`mod-ollama-chat`](https://github.com/DustinHendrickson/mod-ollama-chat) — bots answer and chat in character through Claude Haiku (Anthropic API, billed to your own account). Installed but **off by default**; see *AI bot chat* below
 
 **Web admin** (`wow-server-sp-admin/`)
-- Dashboard — live server status, player/bot counts, uptime, log viewer, and Start / Stop / Restart with a live SSE progress log
+- Dashboard — live server status, player/bot counts, uptime, log viewer, and Start / Stop / Restart with a live SSE progress log; an AI Chat card shows whether bot chat is working or failing (and why)
 - Players — who is online, with per-character stats
 - Stats — top characters by level, kills, and playtime
-- Settings — browse, edit, and apply any of the ~1 800 server config keys; live apply + rollback
+- Settings — browse, edit, and apply any of the ~2 350 server config keys; live apply + rollback
 - Backups — trigger manual backups, browse archives, and restore from any snapshot
 - Cloud backup (optional) — copy new backup archives to a folder in your own Proton Drive; the session is encrypted and sealed to the server's TPM
 - Progression — unlock expansion content per character — manually advance characters through Classic, TBC, and WotLK
 
 **AI assistant skill** (`skills/wow-server-sp-gamemaster/`)
 - Installable skill that gives an AI assistant deep knowledge of this stack
-- Covers GM commands, playerbot control, raid strategies, AH bot, individual progression, admin app, and troubleshooting
+- Covers GM commands, playerbot control, raid strategies, AH bot, individual progression, AI bot chat, admin app, and troubleshooting
 
 ## Prerequisites
 
@@ -68,6 +69,17 @@ Verify it's working:
 ```bash
 ./wow-server-sp-admin/scripts/verify-azerothcore-admin.sh
 ```
+
+## AI bot chat (optional)
+
+Off after install. To turn it on (each reply is a billed Anthropic API request; expect a few dollars a month for two players):
+
+1. Create an API key in the Anthropic Console and set a monthly spend limit there (e.g. $10).
+2. As your normal user (not `sudo`), write it to `/opt/stacks/azerothcore/secrets/ollama-chat.env` as one line `AC_OLLAMA_CHAT_API_KEY=<key>` (one line, no quotes, no spaces: anything else makes every `docker compose` command of the stack fail), mode 600: `(umask 077 && nano /opt/stacks/azerothcore/secrets/ollama-chat.env)`. The file is never put into a backup archive, so keep your own copy.
+3. Optional: `./scripts/ai-chat-smoke-test.sh` sends about 10 billed test requests (well under $0.10) to check the key and model.
+4. In the admin's **Settings**, set `OllamaChat.Enable` to `1` and Apply.
+
+Bots then answer `/say`, party chat and players who name them (not whispers, General/Trade or guild chat unless named), and chat on their own near a human player. The chat text of players near a bot is sent to Anthropic. Turn it off again with `OllamaChat.Enable = 0`. Details and troubleshooting: `skills/wow-server-sp-gamemaster/references/ref-ai-chat.md`.
 
 ## Operations
 
