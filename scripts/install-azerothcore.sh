@@ -981,7 +981,6 @@ verify_managed_env_vars_bound_in_worldserver() {
         AC_PLAYERBOTS_MAX_RANDOM_BOTS
         AC_PLAYERBOTS_BOT_ACTIVE_ALONE
         AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER
-        AC_PLAYERBOTS_ENABLE_PERIODIC_ONLINE_OFFLINE
         AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IS_FRIEND
         AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD
         AC_PLAYERBOTS_DATABASE_SYNCH_THREADS
@@ -2238,7 +2237,6 @@ adopt_existing_install() {
         for var in \
             AC_PLAYERBOTS_BOT_ACTIVE_ALONE \
             AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER \
-            AC_PLAYERBOTS_ENABLE_PERIODIC_ONLINE_OFFLINE \
             AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IS_FRIEND \
             AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD \
             AC_PLAYERBOTS_DATABASE_SYNCH_THREADS
@@ -2916,11 +2914,9 @@ services:
       # Playerbot activation profile (formerly written into playerbots.conf):
       # BotActiveAlone = 0 turns off background AI when no real player is nearby;
       # ForceWhenIsFriend = 1 activates a bot when a real player is on its friend list;
-      # DisabledWithoutRealPlayer = 1 keeps the realm cheap when nobody is online;
-      # EnablePeriodicOnlineOffline = 1 rotates which bots are logged in over time.
+      # DisabledWithoutRealPlayer = 1 keeps the realm cheap when nobody is online.
       AC_PLAYERBOTS_BOT_ACTIVE_ALONE: "0"
       AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER: "1"
-      AC_PLAYERBOTS_ENABLE_PERIODIC_ONLINE_OFFLINE: "1"
       AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IS_FRIEND: "1"
       AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD: "0"
       AC_PLAYERBOTS_DATABASE_SYNCH_THREADS: "2"
@@ -3061,7 +3057,6 @@ EOF
         '      AC_PLAYERBOTS_UPDATES_ENABLE_DATABASES: "1"' \
         '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE: "0"' \
         '      AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER: "1"' \
-        '      AC_PLAYERBOTS_ENABLE_PERIODIC_ONLINE_OFFLINE: "1"' \
         '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IS_FRIEND: "1"' \
         '      AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD: "0"' \
         '      AC_PLAYERBOTS_DATABASE_SYNCH_THREADS: "2"' \
@@ -3178,7 +3173,6 @@ if should_run_phase "2.6"; then
         AC_PLAYERBOTS_MAX_RANDOM_BOTS \
         AC_PLAYERBOTS_BOT_ACTIVE_ALONE \
         AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER \
-        AC_PLAYERBOTS_ENABLE_PERIODIC_ONLINE_OFFLINE \
         AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IS_FRIEND \
         AC_PLAYERBOTS_BOT_ACTIVE_ALONE_FORCE_WHEN_IN_GUILD \
         AC_PLAYERBOTS_DATABASE_SYNCH_THREADS \

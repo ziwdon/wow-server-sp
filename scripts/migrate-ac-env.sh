@@ -9,6 +9,14 @@ set -euo pipefail
 # AC_AI_PLAYERBOT_<X> env var becomes AC_PLAYERBOTS_<X>; the suffix never
 # changed upstream, so the prefix swap is exact.
 #
+# Also deletes env vars whose config key upstream removed with no
+# replacement name (REMOVED below): AzerothCore ignores an unknown AC_* var
+# silently, so a leftover one only misleads (Check 12/23 would flag it).
+#   AC_PLAYERBOTS_ENABLE_PERIODIC_ONLINE_OFFLINE: mod-playerbots #2774 replaced
+#   the account-based periodic login rotation with Playerbots.RandomBotCountMode
+#   (default 0 = static, the old behaviour with EnablePeriodicOnlineOffline = 0
+#   or with Min/MaxRandomBots equal).
+#
 # Optionally pins extra AC_* values into docker-compose.admin.yml
 # (--pin AC_KEY=VALUE) so an upstream default change cannot silently alter
 # this server's behaviour.
@@ -102,6 +110,7 @@ dists = sys.argv[6 + int(n_pins):]
 dry_run = dry_run == "true"
 
 OLD, NEW = "AC_AI_PLAYERBOT_", "AC_PLAYERBOTS_"
+REMOVED = frozenset({"AC_PLAYERBOTS_ENABLE_PERIODIC_ONLINE_OFFLINE"})
 ENV_LINE = re.compile(r"^(\s+)(AC_[A-Z0-9_]+):(.*)$")
 PIN = re.compile(r"^(AC_[A-Z0-9_]+)=([A-Za-z0-9._,:-]*)$")
 INDENT = "      "
@@ -137,6 +146,11 @@ def rename(path: Path) -> tuple[list[str], int]:
     return out, count
 
 
+def drop_removed(lines: list[str]) -> tuple[list[str], int]:
+    out = [line for line in lines if not ((m := ENV_LINE.match(line)) and m.group(2) in REMOVED)]
+    return out, len(lines) - len(out)
+
+
 def apply_pins(path: Path, lines: list[str]) -> tuple[list[str], int]:
     if not pins:
         return lines, 0
@@ -158,6 +172,8 @@ def apply_pins(path: Path, lines: list[str]) -> tuple[list[str], int]:
         if not m:
             fail(f"invalid --pin {pin!r} (expected AC_KEY=VALUE with a shell-safe value)")
         key, value = m.groups()
+        if key in REMOVED:
+            fail(f"--pin {key}: upstream removed this setting; it would be ignored")
         if key in present:
             if present[key] != value:
                 fail(f"{path}: {key} is already '{present[key]}'; refusing to replace it with '{value}'")
@@ -200,11 +216,12 @@ for path in targets:
         lines, renamed = rename(path)
     else:
         lines, renamed = [], 0
+    lines, dropped = drop_removed(lines)
     pinned = 0
     if path == Path(admin):
         lines, pinned = apply_pins(path, lines)
     new_lines[path] = lines
-    print(f"{path}: {renamed} renamed, {pinned} pinned")
+    print(f"{path}: {renamed} renamed, {dropped} removed, {pinned} pinned")
 
 validate(targets, new_lines)
 

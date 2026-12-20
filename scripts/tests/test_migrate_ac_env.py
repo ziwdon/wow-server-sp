@@ -207,3 +207,28 @@ def test_a_rerun_never_overwrites_the_first_backup(tmp_path):
     assert r.returncode == 0, r.stderr
     assert (tmp_path / "bk" / "docker-compose.override.yml.pre-migrate").read_text() == OVERRIDE
     assert (tmp_path / "bk" / "docker-compose.admin.yml.pre-migrate").read_text() == ADMIN
+
+
+def test_removed_upstream_var_is_deleted_from_both_overlays(tmp_path):
+    # mod-playerbots #2774 removed Playerbots.EnablePeriodicOnlineOffline with
+    # no replacement name; a leftover env var would only be silently ignored.
+    stack = _stack(tmp_path, admin=ADMIN + "      AC_PLAYERBOTS_ENABLE_PERIODIC_ONLINE_OFFLINE: '0'\n")
+    override = stack / "docker-compose.override.yml"
+    override.write_text(OVERRIDE + '      AC_PLAYERBOTS_ENABLE_PERIODIC_ONLINE_OFFLINE: "1"\n')
+    r = _run(tmp_path, stack, "--backup-dir", str(tmp_path / "bk"),
+             "--validate-against", str(tmp_path / "new.conf.dist"))
+    assert r.returncode == 0, r.stderr
+    assert "1 removed" in r.stdout
+    for path in (override, stack / "docker-compose.admin.yml"):
+        assert "PERIODIC_ONLINE_OFFLINE" not in path.read_text()
+    assert "AC_RATE_XP_PET: '5'" in (stack / "docker-compose.admin.yml").read_text()
+    again = _run(tmp_path, stack, "--backup-dir", str(tmp_path / "bk2"))
+    assert again.returncode == 0 and "0 removed" in again.stdout
+
+
+def test_pinning_a_removed_var_is_refused(tmp_path):
+    stack = _stack(tmp_path)
+    r = _run(tmp_path, stack, "--backup-dir", str(tmp_path / "bk"),
+             "--pin", "AC_PLAYERBOTS_ENABLE_PERIODIC_ONLINE_OFFLINE=0")
+    assert r.returncode == 1
+    assert "upstream removed this setting" in r.stderr

@@ -429,4 +429,6 @@ def test_client_data_version_must_match_the_pin(tmp_path):
 def test_unpinned_checkouts_fail(tmp_path):
     stack, bind = _stack(tmp_path), _stubs(tmp_path)
     r = _run(stack, bind)
-    assert "pinned 3f2969ddb0da" in r.stdout
+    versions = (Path(__file__).resolve().parents[1] / "upstream-versions.env").read_text()
+    core_rev = next(line.split("=", 1)[1] for line in versions.splitlines() if line.startswith("AC_CORE_REV="))
+    assert f"pinned {core_rev[:12]}" in r.stdout
