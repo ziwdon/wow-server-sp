@@ -3045,3 +3045,34 @@ def test_rollback_removes_an_unfinished_temporary_clone(tmp_path):
     body = script[script.index("remove_added_module() {"):]
     body = body[:body.index("\n}\n")]
     assert 'rm -rf -- "$path.acup-clone"' in body
+
+def _module_patch(tmp_path: Path, module_dir: Path, text: str, name: str) -> str:
+    """A patch that turns module_dir's committed README into `text`."""
+    scratch = tmp_path / f"patch-{name}"
+    _git("clone", "-q", str(module_dir), str(scratch), cwd=tmp_path)
+    (scratch / "README").write_text(text)
+    return _git("diff", cwd=scratch) + "\n"
+
+
+@pytest.mark.parametrize("live_has, ok", [("old", True), ("other", False)])
+def test_preflight_accepts_the_previous_toolings_version_of_a_refreshed_patch(tmp_path, live_has, ok):
+    # The pins moved and the mod-playerbots patch was refreshed for the new
+    # tree: the live checkout still carries the version the stack was installed
+    # with (--previous-repo-rev). switch_code discards it and applies the new one.
+    tools, stack, bind, _ = _fixture(tmp_path)
+    live = stack / "modules/mod-playerbots"
+    patches = tools / "patches/mod-playerbots"
+    shutil.rmtree(patches)
+    patches.mkdir()
+    old = _module_patch(tmp_path, live, "old patched line\n", "old")
+    (patches / "0001-x.patch").write_text(old)
+    _git("add", "-A", ".", cwd=tmp_path / "repo")
+    _git("commit", "-qm", "tooling with the old patch", cwd=tmp_path / "repo")
+    previous = _git("rev-parse", "HEAD", cwd=tmp_path / "repo")
+    (patches / "0001-x.patch").write_text(_module_patch(tmp_path, live, "refreshed patched line\n", "new"))
+    (live / "README").write_text("old patched line\n" if live_has == "old" else "a local edit\n")
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    if ok:
+        assert f"[OK]   mod-playerbots: {live} clean at" in r.stdout, r.stdout + r.stderr
+    else:
+        assert f"[FAIL] mod-playerbots: {live} has local modifications that are not managed patches" in r.stdout

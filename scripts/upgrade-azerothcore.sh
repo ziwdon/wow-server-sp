@@ -614,17 +614,53 @@ module_conf_matches_dist_except_guids() {
 }
 
 # module_diff_is_only_managed_patches MODULE_DIR — tracked changes are allowed
-# only when they are exactly this repository's applied local patches.
+# only when they are exactly the applied local patches of this repository or,
+# when a patch was refreshed for the new pins, of the --previous-repo-rev
+# tooling the live stack was installed with (its tree still carries the old
+# version of the patch; switch_code discards it and applies the new one).
 module_diff_is_only_managed_patches() {
-    local dir="$1" module patch patched_files changed
+    local dir="$1" module
     git -C "$dir" diff --quiet && return 0
     module="$(basename "$dir")"
-    patched_files=""
-    for patch in "$SCRIPT_DIR/patches/$module"/*.patch; do
-        [ -f "$patch" ] || continue
-        git -C "$dir" apply --reverse --check "$patch" 2>/dev/null || return 1
-        patched_files+="$(git -C "$dir" apply --numstat "$patch" | awk '{print $3}')"$'\n'
-    done
+    patches_explain_diff "$dir" current "$module" && return 0
+    [ -n "${PREVIOUS_REPO_REV:-}" ] && patches_explain_diff "$dir" previous "$module"
+}
+
+# patch_names SET MODULE — the module's patch file names in the current tree
+# (SET=current) or in the --previous-repo-rev commit (SET=previous).
+patch_names() {
+    if [ "$1" = current ]; then
+        for patch in "$SCRIPT_DIR/patches/$2"/*.patch; do
+            [ -f "$patch" ] && basename "$patch"
+        done
+    else
+        git -C "$REPO_DIR" ls-tree --name-only "${PREVIOUS_REPO_REV}:scripts/patches/$2" 2>/dev/null | grep '\.patch$'
+    fi
+    return 0
+}
+
+# patch_text SET MODULE NAME — one patch file's content (stdout).
+patch_text() {
+    if [ "$1" = current ]; then
+        cat "$SCRIPT_DIR/patches/$2/$3"
+    else
+        git -C "$REPO_DIR" show "${PREVIOUS_REPO_REV}:scripts/patches/$2/$3"
+    fi
+}
+
+# patches_explain_diff DIR SET MODULE — every patch of SET is applied in DIR and
+# the tracked changes touch no file outside them. No patch = nothing explains.
+# Patches go to git on stdin, so nothing is written (preflight is read-only).
+patches_explain_diff() {
+    local dir="$1" set="$2" module="$3" name text patched_files="" changed any=1
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        any=0
+        text="$(patch_text "$set" "$module" "$name")" || return 1
+        git -C "$dir" apply --reverse --check - <<< "$text" 2>/dev/null || return 1
+        patched_files+="$(git -C "$dir" apply --numstat - <<< "$text" | awk '{print $3}')"$'\n'
+    done < <(patch_names "$set" "$module")
+    [ "$any" = 0 ] || return 1
     changed="$(git -C "$dir" diff --name-only)"
     [ -z "$(comm -23 <(printf '%s\n' "$changed" | sort -u) <(printf '%s' "$patched_files" | sort -u))" ]
 }
