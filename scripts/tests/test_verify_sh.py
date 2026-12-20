@@ -51,11 +51,12 @@ case "$1" in
   inspect)
     last="${@: -1}"
     case "$*" in
+      *Config.Env*) printf '%b' "${FAKE_WS_ENV:-}" ;;
       *ExitCode*) echo 0 ;;
       *StartedAt*) echo "${FAKE_STARTED_AT:-2026-07-12T00:00:00Z}" ;;
       *LogConfig*) echo "${FAKE_LOG_CONFIG:-json-file 100m 10}" ;;
-      *State.Status*) case " ${FAKE_NOT_RUNNING:-} " in *" $last "*) echo exited ;; *) echo running ;; esac ;;
-      *) echo running ;;
+      *State.Status*) case " ${FAKE_NOT_RUNNING:-} " in *" $last "*) echo exited ;; *) echo "${FAKE_WS_STATUS:-running}" ;; esac ;;
+      *) echo "${FAKE_WS_STATUS:-running}" ;;
     esac ;;
   exec) case "$*" in
     *localAddress*) echo "${FAKE_REALM_LOCAL:-}" ;;
@@ -496,3 +497,94 @@ def test_unpinned_checkouts_fail(tmp_path):
     versions = (Path(__file__).resolve().parents[1] / "upstream-versions.env").read_text()
     core_rev = next(line.split("=", 1)[1] for line in versions.splitlines() if line.startswith("AC_CORE_REV="))
     assert f"pinned {core_rev[:12]}" in r.stdout
+
+
+AI_SECRET = "sk-ant-test-SECRET"
+AI_GEN_401 = "[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 812ms): HTTP 401: invalid x-api-key"
+AI_CRED = (
+    "[Ollama Chat] The provider rejected the credentials (HTTP 401). Check that OllamaChat.ApiKey is a valid "
+    "key for this provider and that OllamaChat.ApiKeyHeader (if set) is the header it expects."
+)
+AI_GEN_429 = "[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 140ms): HTTP 429: slow down"
+AI_POST = "[Ollama Chat] HTTP POST to api.anthropic.com:443/v1/messages failed: Could not establish connection"
+AI_GEN_CONN = "[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 10004ms): Could not establish connection"
+AI_ENV_ON = f"PATH=/usr/bin\\nAC_OLLAMA_CHAT_API_KEY={AI_SECRET}\\nAC_OLLAMA_CHAT_ENABLE=1\\n"
+
+
+def _ai_stack(tmp_path: Path, *, installed=True, key=True, log_lines=(), conf=None) -> Path:
+    stack = _stack(tmp_path)
+    if installed:
+        (stack / "modules" / "mod-ollama-chat").mkdir(parents=True)
+    if key:
+        (stack / "secrets").mkdir()
+        (stack / "secrets" / "ollama-chat.env").write_text(f"AC_OLLAMA_CHAT_API_KEY={AI_SECRET}\n")
+    if conf is not None:
+        (stack / "configs" / "modules" / "mod_ollama_chat.conf").write_text(conf)
+    (stack / "logs" / "Server.log").write_text("".join(f"{line}\n" for line in ("WORLD: World Initialized", *log_lines)))
+    return stack
+
+
+def _ai_lines(result: subprocess.CompletedProcess[str]) -> list[str]:
+    return [line for line in result.stdout.splitlines() if "AI chat" in line]
+
+
+@pytest.mark.parametrize(
+    "setup,env,expected",
+    [
+        ({"installed": False}, {}, "[INFO] AI chat: not installed"),
+        ({}, {"FAKE_WS_ENV": f"AC_OLLAMA_CHAT_API_KEY={AI_SECRET}\\nAC_OLLAMA_CHAT_ENABLE=0\\n"}, "[INFO] AI chat: off"),
+        ({"conf": "OllamaChat.Enable = 0\n"}, {"FAKE_WS_ENV": f"AC_OLLAMA_CHAT_API_KEY={AI_SECRET}\\n"}, "[INFO] AI chat: off"),
+        ({"key": False}, {"FAKE_WS_ENV": AI_ENV_ON}, "[INFO] AI chat: on, key file missing"),
+        ({}, {"FAKE_WS_ENV": AI_ENV_ON}, "[INFO] AI chat: on, no failures this boot"),
+        (
+            {"log_lines": (AI_GEN_401, AI_CRED, AI_GEN_429)},
+            {"FAKE_WS_ENV": AI_ENV_ON},
+            "[INFO] AI chat: on, 2 failures this boot, last: spend limit or rate limit (HTTP 429)",
+        ),
+        (
+            {"log_lines": (AI_GEN_401, AI_CRED)},
+            {"FAKE_WS_ENV": AI_ENV_ON},
+            "[INFO] AI chat: on, 1 failure this boot, last: key rejected (HTTP 401)",
+        ),
+        (
+            {"log_lines": (AI_POST, AI_GEN_CONN)},
+            {"FAKE_WS_ENV": AI_ENV_ON},
+            "[INFO] AI chat: on, 1 failure this boot, last: network error",
+        ),
+        (
+            {"log_lines": (AI_GEN_401,)},
+            {"FAKE_WS_ENV": AI_ENV_ON, "FAKE_WS_STATUS": "exited"},
+            "[INFO] AI chat: status unknown (world server not running)",
+        ),
+    ],
+)
+def test_ai_chat_status_is_one_info_line(tmp_path, setup, env, expected):
+    stack = _ai_stack(tmp_path, **setup)
+    result = _run(stack, _stubs(tmp_path), **env)
+    assert _ai_lines(result) == [expected]
+    _assert_complete_summary(result)
+
+
+def test_ai_chat_unreadable_server_log_is_status_unknown(tmp_path):
+    stack = _ai_stack(tmp_path)
+    (stack / "logs" / "Server.log").unlink()
+    (stack / "logs" / "Server.log").mkdir()
+    result = _run(stack, _stubs(tmp_path), FAKE_WS_ENV=AI_ENV_ON)
+    assert _ai_lines(result) == ["[INFO] AI chat: status unknown (Server.log unreadable)"]
+
+
+def test_ai_chat_line_never_fails_and_never_prints_the_key_or_a_provider_message(tmp_path):
+    control = _run(_ai_stack(tmp_path / "control", installed=False), _stubs(tmp_path / "control"))
+    stack = _ai_stack(
+        tmp_path / "case",
+        log_lines=(AI_GEN_401, AI_CRED, f"[Ollama Chat] Delivery exception: {AI_SECRET}"),
+    )
+    result = _run(stack, _stubs(tmp_path / "case"), FAKE_WS_ENV=AI_ENV_ON)
+    assert _ai_lines(result) == ["[INFO] AI chat: on, 2 failures this boot, last: network error"]
+    assert result.stdout.count("[FAIL]") == control.stdout.count("[FAIL]")
+    assert result.returncode == control.returncode
+    for text in (result.stdout, result.stderr):
+        assert AI_SECRET not in text
+        assert "invalid x-api-key" not in text
+        assert "[Ollama Chat]" not in text
+    _assert_complete_summary(result)

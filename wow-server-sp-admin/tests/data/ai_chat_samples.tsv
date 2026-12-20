@@ -1,0 +1,36 @@
+# expected reason <TAB> expected HTTP status (- = none) <TAB> Server.log line.
+# Reason "-" = not a failure line. Shared by tests/test_ai_chat_status.py and
+# scripts/tests/test_ai_chat_patterns_parity.py; append real lines from a rehearsal here.
+key rejected	401	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 812ms): HTTP 401: invalid x-api-key
+key rejected	403	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 95ms): HTTP 403: Your API key does not have permission to use the specified resource.
+key rejected	401	[Ollama Chat] The provider rejected the credentials (HTTP 401). Check that OllamaChat.ApiKey is a valid key for this provider and that OllamaChat.ApiKeyHeader (if set) is the header it expects.
+key rejected	403	[Ollama Chat] The provider rejected the credentials (HTTP 403). OllamaChat.ApiKey is empty; this provider needs one.
+spend limit or rate limit	429	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 140ms): HTTP 429: Number of request tokens has exceeded your per-minute rate limit
+Anthropic unavailable	500	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 2210ms): HTTP 500: Internal server error
+Anthropic unavailable	503	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 61ms): HTTP 503
+Anthropic unavailable	529	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 3302ms): HTTP 529: Overloaded
+request rejected	400	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 77ms): HTTP 400: max_tokens: Field required
+request rejected	404	[Ollama Chat] Generation failed (model 'claude-haiku-9', 70ms): HTTP 404: model: claude-haiku-9
+request rejected	400	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 77ms): HTTP 400: forged (model 'x', 1ms): HTTP 401: invalid x-api-key
+other	302	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 50ms): HTTP 302
+no HTTPS support in this build	-	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 0ms): HTTPS requested but the module was built without OpenSSL support.
+no HTTPS support in this build	-	[Ollama Chat] HTTPS requested but the module was built without OpenSSL support.
+no HTTPS support in this build	-	[Ollama Chat] HTTP POST to api.anthropic.com:443/v1/messages failed: HTTPS requested but the module was built without OpenSSL support.
+network error	-	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 10004ms): Could not establish connection
+network error	-	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 30001ms): Connection timed out
+network error	-	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 120ms): SSL server verification failed
+network error	-	[Ollama Chat] HTTP POST to api.anthropic.com:443/v1/messages failed: Could not establish connection
+network error	-	[Ollama Chat] HTTP client exception: std::bad_alloc
+network error	-	[Ollama Chat] Worker exception: std::bad_alloc
+network error	-	[Ollama Chat] Unknown worker exception.
+network error	-	[Ollama Chat] Delivery exception: map::at
+no answer (all thinking)	-	[Ollama Chat] Model 'claude-haiku-5-5' returned 2043 characters of reasoning and no answer. NumPredict=0 plus ReasoningTokenReserve=512 was not enough to finish reasoning and reply; raise one of them, or set NumPredict = 0.
+other	-	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 900ms): Failed to parse response JSON
+other	-	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 900ms): std::bad_alloc
+other	-	[Ollama Chat] Generation failed (model 'claude-haiku-5-5', 0ms): unknown error
+-	-	[Ollama Chat] Generation ok in 512ms (think=no), 40 chars.
+-	-	[Ollama Chat] Provider returned HTTP 429 (rate limited / busy); waiting 2s and retrying. Further occurrences are logged at debug level only. If this is frequent, lower OllamaChat.MaxConcurrentQueries or the chatter rates.
+-	-	WORLD: World Initialized
+-	-	Generation failed (model 'claude-haiku-5-5', 812ms): HTTP 401: invalid x-api-key
+-	-	[Ollama Chat] Generation failed (model 'claude-haiku-5-5'): HTTP 401
+-	-	[Ollama Chat] The provider rejected the credentials (HTTP ?).

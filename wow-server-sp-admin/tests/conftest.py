@@ -59,3 +59,12 @@ def _reset_dbc_store():
     from app.services import dbc
 
     dbc.reset_store()
+
+
+@pytest.fixture(autouse=True)
+def _reset_ai_chat_monitor():
+    """Drop the process-wide AI chat monitor (it caches ``AC_STACK_DIR``'s paths) between tests."""
+    yield
+    from app.services import ai_chat_status
+
+    ai_chat_status.reset_monitor()

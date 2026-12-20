@@ -1079,6 +1079,240 @@ for c in ac-worldserver ac-authserver ac-database; do
     fi
 done
 
+# ============================================================================
+# Check 28 — AI chat status (informational)
+# mod-ollama-chat logs every failure to "module.ollamachat" at error level, which
+# this server routes to the console and Server.log only (Logger.module=4,Console
+# Server), never Errors.log — so Check 16 stays green while every bot is silent.
+# One INFO line, never FAIL: an outage at Anthropic must not fail a verify (the
+# admin redeploy rolls back when its verifier fails).
+# Kinds (first matching pattern decides): the five event kinds are one lost reply
+# each and are counted; the others accompany a "Generation failed" line of the
+# same request (credentials-rejected after it; http-post-failed,
+# http-client-exception and no-openssl before it) and only refine its reason —
+# the higher-priority one of AI_CHAT_REASONS wins.  Event patterns come first, so
+# "grep -c" over them counts exactly the event lines.  The reason of the last
+# event is judged from the last 8 matching lines with that adjacency rule.
+# Each entry is "key|ERE".  The table, the reasons and the classification are
+# shared with wow-server-sp-admin/app/services/ai_chat_status.py (the dashboard's
+# AI chat card); scripts/tests/test_ai_chat_patterns_parity.py keeps them equal.
+# The raw line is never printed (a provider message is untrusted text), the key
+# file is only tested with test -f (never read), and of the container env only
+# the AC_OLLAMA_CHAT_ENABLE line is read.
+# ============================================================================
+# >>> ai-chat-classifier
+AI_CHAT_FAILURE_PATTERNS=(
+    'generation-failed|\[Ollama Chat\] Generation failed \(model [^)]*, [0-9]+ms\): '
+    'reasoning-only|\[Ollama Chat\] Model .* returned [0-9]+ characters of reasoning and no answer\.'
+    'worker-exception|\[Ollama Chat\] Worker exception: '
+    'worker-unknown-exception|\[Ollama Chat\] Unknown worker exception\.'
+    'delivery-exception|\[Ollama Chat\] Delivery exception: '
+    'credentials-rejected|\[Ollama Chat\] The provider rejected the credentials \(HTTP [0-9]+\)'
+    'http-post-failed|\[Ollama Chat\] HTTP POST to [^ ]* failed: '
+    'http-client-exception|\[Ollama Chat\] HTTP client exception: '
+    'no-openssl|\[Ollama Chat\] HTTPS requested but the module was built without OpenSSL support\.'
+)
+AI_CHAT_REASONS=(
+    'key rejected'
+    'spend limit or rate limit'
+    'Anthropic unavailable'
+    'request rejected'
+    'no HTTPS support in this build'
+    'network error'
+    'no answer (all thinking)'
+    'other'
+)
+AI_CHAT_NO_OPENSSL_TEXT='HTTPS requested but the module was built without OpenSSL support'
+
+ai_chat_is_event() {
+    case "$1" in
+        generation-failed|reasoning-only|worker-exception|worker-unknown-exception|delivery-exception) return 0 ;;
+    esac
+    return 1
+}
+
+ai_chat_is_before() {
+    case "$1" in
+        http-post-failed|http-client-exception|no-openssl) return 0 ;;
+    esac
+    return 1
+}
+
+# Prints the kind of a line (first matching pattern); returns 1 when none matches.
+ai_chat_kind() {
+    local entry re
+    for entry in "${AI_CHAT_FAILURE_PATTERNS[@]}"; do
+        re="${entry#*|}"
+        if [[ $1 =~ $re ]]; then
+            printf '%s' "${entry%%|*}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ai_chat_status_reason() {
+    local s="$1"
+    if [ "$s" -eq 401 ] || [ "$s" -eq 403 ]; then
+        printf '%s' 'key rejected'
+    elif [ "$s" -eq 429 ]; then
+        printf '%s' 'spend limit or rate limit'
+    elif [ "$s" -ge 500 ] && [ "$s" -le 599 ]; then
+        printf '%s' 'Anthropic unavailable'
+    elif [ "$s" -ge 400 ] && [ "$s" -le 499 ]; then
+        printf '%s' 'request rejected'
+    else
+        printf '%s' 'other'
+    fi
+}
+
+# Prints "reason|status" (status empty when unknown) for a line of kind $1.
+ai_chat_classify() {
+    local kind="$1" line="$2" err s
+    local re_gen='\[Ollama Chat\] Generation failed \(model [^)]*, [0-9]+ms\): (.*)$'
+    local re_http='^HTTP ([0-9]{3})(:|$)'
+    local re_cred='\[Ollama Chat\] The provider rejected the credentials \(HTTP ([0-9]{3})\)'
+    local re_post='\[Ollama Chat\] HTTP POST to [^ ]* failed: (.*)$'
+    case "$kind" in
+        generation-failed)
+            err=""
+            if [[ $line =~ $re_gen ]]; then err="${BASH_REMATCH[1]}"; fi
+            if [[ $err =~ $re_http ]]; then
+                s=$((10#${BASH_REMATCH[1]}))
+                printf '%s|%s' "$(ai_chat_status_reason "$s")" "$s"
+            elif [[ $err == "$AI_CHAT_NO_OPENSSL_TEXT"* ]]; then
+                printf '%s|' 'no HTTPS support in this build'
+            else
+                case "$err" in
+                    "Could not establish connection"|"Failed to bind IP address"|"Failed to read connection"|\
+                    "Failed to write connection"|"Maximum redirect count exceeded"|"Connection handling canceled"|\
+                    "SSL connection failed"|"SSL certificate loading failed"|"SSL server verification failed"|\
+                    "SSL server hostname verification failed"|"Unsupported HTTP multipart boundary characters"|\
+                    "Compression failed"|"Connection timed out"|"Proxy connection failed"|"Unknown"|"Invalid")
+                        printf '%s|' 'network error' ;;
+                    *) printf '%s|' 'other' ;;
+                esac
+            fi
+            ;;
+        credentials-rejected)
+            if [[ $line =~ $re_cred ]]; then
+                printf '%s|%s' 'key rejected' "$((10#${BASH_REMATCH[1]}))"
+            else
+                printf '%s|' 'key rejected'
+            fi
+            ;;
+        reasoning-only) printf '%s|' 'no answer (all thinking)' ;;
+        http-post-failed)
+            if [[ $line =~ $re_post ]] && [[ ${BASH_REMATCH[1]} == "$AI_CHAT_NO_OPENSSL_TEXT"* ]]; then
+                printf '%s|' 'no HTTPS support in this build'
+            else
+                printf '%s|' 'network error'
+            fi
+            ;;
+        no-openssl) printf '%s|' 'no HTTPS support in this build' ;;
+        *) printf '%s|' 'network error' ;;
+    esac
+}
+
+ai_chat_reason_index() {
+    local i
+    for i in "${!AI_CHAT_REASONS[@]}"; do
+        if [ "${AI_CHAT_REASONS[$i]}" = "$1" ]; then
+            printf '%s' "$i"
+            return 0
+        fi
+    done
+    printf '%s' "${#AI_CHAT_REASONS[@]}"
+}
+
+# An event's "reason|status" refined by an adjacent accompanying line's.
+ai_chat_combine() {
+    local ev_reason="${1%|*}" ev_status="${1##*|}" ex_reason="${2%|*}" ex_status="${2##*|}"
+    if [ "$(ai_chat_reason_index "$ex_reason")" -lt "$(ai_chat_reason_index "$ev_reason")" ]; then
+        printf '%s|%s' "$ex_reason" "${ex_status:-$ev_status}"
+    else
+        printf '%s|%s' "$ev_reason" "${ev_status:-$ex_status}"
+    fi
+}
+
+# Reads matching lines on stdin; prints "reason|status" of the last event, if any.
+ai_chat_last_event() {
+    local line kind cls prev_kind="" prev_cls="" last=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        kind="$(ai_chat_kind "$line")" || continue
+        cls="$(ai_chat_classify "$kind" "$line")"
+        if ai_chat_is_event "$kind"; then
+            last="$cls"
+            if ai_chat_is_before "$prev_kind"; then
+                last="$(ai_chat_combine "$last" "$prev_cls")"
+            fi
+        elif [ "$kind" = credentials-rejected ] && ai_chat_is_event "$prev_kind" && [ -n "$last" ]; then
+            last="$(ai_chat_combine "$last" "$cls")"
+        fi
+        prev_kind="$kind"
+        prev_cls="$cls"
+    done
+    if [ -n "$last" ]; then
+        printf '%s\n' "$last"
+    fi
+}
+# <<< ai-chat-classifier
+
+ai_chat_failures() {
+    if [ "$1" -eq 1 ]; then printf '1 failure'; else printf '%s failures' "$1"; fi
+}
+
+AI_CHAT_LOG="${STACK_DIR}/logs/Server.log"
+if [ ! -d "${STACK_DIR}/modules/mod-ollama-chat" ]; then
+    info "AI chat: not installed"
+else
+    ai_ws_status="$(docker inspect --format='{{.State.Status}}' ac-worldserver 2>/dev/null || echo missing)"
+    # Only the one line; the env also holds AC_OLLAMA_CHAT_API_KEY and is never echoed.
+    ai_enable_line="$(grep -a -m1 '^AC_OLLAMA_CHAT_ENABLE=' < <(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' ac-worldserver 2>/dev/null) || true)"
+    if [ -n "$ai_enable_line" ]; then
+        ai_enabled="${ai_enable_line#AC_OLLAMA_CHAT_ENABLE=}"
+    else
+        ai_enabled="$(sed -nE 's/^[[:space:]]*OllamaChat\.Enable[[:space:]]*=[[:space:]]*"?([0-9]+)"?[[:space:]]*$/\1/p' \
+            "${STACK_DIR}/configs/modules/mod_ollama_chat.conf" 2>/dev/null | tail -n 1)"
+    fi
+    unset ai_enable_line
+    if [ "$ai_ws_status" != "running" ]; then
+        info "AI chat: status unknown (world server not running)"
+    elif [ "${ai_enabled// /}" = "0" ]; then
+        info "AI chat: off"
+    elif [ ! -f "${STACK_DIR}/secrets/ollama-chat.env" ]; then
+        info "AI chat: on, key file missing"
+    elif [ ! -f "$AI_CHAT_LOG" ] || [ ! -r "$AI_CHAT_LOG" ]; then
+        info "AI chat: status unknown (Server.log unreadable)"
+    else
+        ai_all_args=()
+        ai_event_args=()
+        for ai_entry in "${AI_CHAT_FAILURE_PATTERNS[@]}"; do
+            ai_all_args+=(-e "${ai_entry#*|}")
+            if ai_chat_is_event "${ai_entry%%|*}"; then
+                ai_event_args+=(-e "${ai_entry#*|}")
+            fi
+        done
+        ai_n="$(grep -a -c -E "${ai_event_args[@]}" < "$AI_CHAT_LOG" 2>/dev/null || true)"
+        ai_n="${ai_n:-0}"
+        if ! [[ $ai_n =~ ^[0-9]+$ ]]; then
+            info "AI chat: status unknown (Server.log unreadable)"
+        elif [ "$ai_n" -eq 0 ]; then
+            info "AI chat: on, no failures this boot"
+        else
+            ai_last="$(grep -a -E "${ai_all_args[@]}" < "$AI_CHAT_LOG" 2>/dev/null | tail -n 8 | ai_chat_last_event)"
+            if [ -z "$ai_last" ]; then
+                # More than seven accompanying lines after the last event: judge it alone.
+                ai_last="$(grep -a -E "${ai_event_args[@]}" < "$AI_CHAT_LOG" 2>/dev/null | tail -n 1 | ai_chat_last_event)"
+            fi
+            ai_reason="${ai_last%|*}"
+            ai_status="${ai_last##*|}"
+            info "AI chat: on, $(ai_chat_failures "$ai_n") this boot, last: ${ai_reason:-other}${ai_status:+ (HTTP ${ai_status})}"
+        fi
+    fi
+fi
+
 echo ""
 echo "TOTAL: $TOTAL checks"
 if [ "$FAIL" -eq 0 ]; then
