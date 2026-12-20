@@ -263,8 +263,7 @@ All distances are in yards.
 | Playerbots.SyncLevelWithPlayers | 0 | Sync max randombot level with the max level of currently online players |
 | Playerbots.PreQuests | 0 | Mark many quests at or below bot level as complete on bot creation (slows creation) |
 | Playerbots.RandomBotJoinLfg | 1 | Enable LFG queue participation for randombots |
-| Playerbots.EnablePeriodicOnlineOffline | 0 | Enable randombots periodically going online/offline to simulate player patterns |
-| Playerbots.PeriodicOnlineOfflineRatio | 2.0 | Ratio of total bots (including offline) to MaxRandomBots; only applies when EnablePeriodicOnlineOffline is on |
+| Playerbots.RandomBotCountMode | 0 | Online randombot count: 0 static (rolled once between Min/MaxRandomBots), 1 variable (re-rolled every RandomBotCountChangeMin/MaxInterval), 2 scheduled (MinRandomBots at RandomBotCountMinTime up to MaxRandomBots at RandomBotCountMaxTime). Replaced EnablePeriodicOnlineOffline (mod-playerbots #2774). Min = Max makes all modes identical |
 | Playerbots.RandomBotAllianceRatio | 50 | Percentage of randombots that are Alliance |
 | Playerbots.RandomBotHordeRatio | 50 | Percentage of randombots that are Horde |
 | Playerbots.DisableDeathKnightLogin | 0 | Prevent Death Knight randombots from logging in |
@@ -460,8 +459,6 @@ See `docs/configs/playerbots.conf.dist` for the full list covering all Classic, 
 | Playerbots.RandomBotUpdateInterval | 20 | Seconds between random bot manager main update loop runs |
 | Playerbots.RandomBotCountChangeMinInterval | 1800 | Minimum seconds before manager re-evaluates total bot count |
 | Playerbots.RandomBotCountChangeMaxInterval | 7200 | Maximum seconds before manager re-evaluates total bot count |
-| Playerbots.MinRandomBotInWorldTime | 600 | Minimum seconds a randombot stays online before logging out |
-| Playerbots.MaxRandomBotInWorldTime | 28800 | Maximum seconds a randombot stays online before logging out |
 | Playerbots.MinRandomBotRandomizeTime | 7200 | Minimum seconds before a bot is eligible for re-randomization |
 | Playerbots.MaxRandomBotRandomizeTime | 1209600 | Maximum seconds before a bot is eligible for re-randomization |
 | Playerbots.RandomBotsPerInterval | 60 | Number of bots processed (login/logout/update) per manager update cycle |
@@ -469,7 +466,6 @@ See `docs/configs/playerbots.conf.dist` for the full list covering all Classic, 
 | Playerbots.MaxRandomBotReviveTime | 300 | Maximum seconds after death before a bot revives |
 | Playerbots.MinRandomBotTeleportInterval | 3600 | Minimum seconds between bot teleports to new areas |
 | Playerbots.MaxRandomBotTeleportInterval | 18000 | Maximum seconds between bot teleports to new areas |
-| Playerbots.PermanentlyInWorldTime | 31104000 | Seconds a "permanent" bot stays in the world (~1 year) |
 
 ---
 
