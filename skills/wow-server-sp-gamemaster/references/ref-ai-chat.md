@@ -18,7 +18,7 @@ Only module defaults that matter here are listed; everything not in "Settings th
 | A human names a bot, or keeps talking to a bot that just answered | That bot at 95 %, without the pacing cooldowns | `DirectAddressReplyChance = 95`, `Cooldown.ConversationWindowSeconds = 180` |
 | Party / raid chat | 90 %; a party of 5 or fewer counts as direct address (no pacing) | `PlayerReplyChance.Party = 90`, `Cooldown.DirectAddressGroupSize = 5` |
 | Whispers | **Not answered** — a whisper to your own bot is a playerbot command | `EnableWhisperReplies = 0` (default, kept) |
-| General / Trade / other custom channels, guild chat | General/Trade: 10 % unless a bot is named or already in conversation with you (then 95 %); guild: only when named | `PlayerReplyChance.Channel = 10`, `PlayerReplyChance.Guild = 0` (installer; module defaults 60 / 70) |
+| General / Trade / other custom channels, guild chat | General/Trade: 10 %, guild: 90 % per bot guildmate online (at most 2 answer); 95 % when a bot is named or already in conversation with you | `PlayerReplyChance.Channel = 10`, `PlayerReplyChance.Guild = 90` (installer; module defaults 60 / 70) |
 | Unprompted chatter | Bots near a human start lines on their own | `EnableRandomChatter = 1` (human within 200 yd, `RandomChatterRealPlayerDistance`) |
 | Reactions to kills, loot, level-ups, deaths, … | Bots near the event | `EnableEventChatter = 1` (human within 40 yd, `EventChatterRealPlayerDistance`) |
 | Guild ambience and guild-event comments | Bots in a guild with a human online | `EnableGuildRandomAmbientChatter = 1`, `EnableGuildEventChatter = 1` |
@@ -41,7 +41,7 @@ In the installer's `docker-compose.override.yml` heredoc (and, for a live server
 | `AC_OLLAMA_CHAT_TEMPERATURE` | `1.0` | `0.8` | Haiku 5.5 rejects any other value: **every request would fail with HTTP 400** |
 | `AC_OLLAMA_CHAT_THINK_MODE` | `off` | `auto` | With this repo's patch (`scripts/patches/mod-ollama-chat/0001-anthropic-thinking-follows-think-mode.patch`) `off` sends `thinking: {type: "disabled"}`: no hidden reasoning, so the whole 1024-token reply budget is the answer. `auto` sends no thinking field, so Claude Haiku 5.5 thinks by its own default (94 % of output tokens in the 2026-12-20 smoke test); the patch widens its reply budget to 2048 for that. `on` asks for adaptive thinking (a fixed thinking budget on Claude older than 4.6, learned from the first 400) with the same 2048 budget. Editable in Settings; Apply recreates the world server |
 | `AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL` | `10` | `60` | Occasional replies in General/Trade without naming a bot (named = always considered) |
-| `AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD` | `0` | `70` | No replies in guild chat |
+| `AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD` | `90` | `70` | Bot guildmates answer guild chat (1–2 per message, `MaxBotsToPick = 2`) |
 | `AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES` | `2` | `0` (unlimited) | Ignored while `WorkerThreads` > 0 (it is); kept for a WorkerThreads=0 setup |
 | `AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE` | `20` | `40` | Hard ceiling on bot messages (and spend) per minute |
 | `AC_OLLAMA_CHAT_BUFF_ENABLE` | `0` | `1` | No buffing passers-by |

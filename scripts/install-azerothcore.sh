@@ -3080,7 +3080,7 @@ services:
       # Apply. Temperature 1.0 is required by the model (any other value: HTTP
       # 400); ThinkMode off sends thinking {type: disabled} (local patch:
       # Claude Haiku 5.5 thinks by default and would spend the reply on it).
-      # Replies only in /say, party and when named; spend is capped by
+      # Replies in /say, party, guild, whispers, sometimes General; spend is capped by
       # MaxConcurrentQueries/RateLimit here and by the Anthropic Console limit.
       AC_OLLAMA_CHAT_ENABLE: "0"
       AC_OLLAMA_CHAT_PROVIDER: "anthropic"
@@ -3089,7 +3089,7 @@ services:
       AC_OLLAMA_CHAT_TEMPERATURE: "1.0"
       AC_OLLAMA_CHAT_THINK_MODE: "off"
       AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL: "10"
-      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD: "0"
+      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD: "90"
       AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES: "2"
       AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE: "20"
       AC_OLLAMA_CHAT_BUFF_ENABLE: "0"
@@ -3232,7 +3232,7 @@ EOF
         '      AC_OLLAMA_CHAT_TEMPERATURE: "1.0"' \
         '      AC_OLLAMA_CHAT_THINK_MODE: "off"' \
         '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL: "10"' \
-        '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD: "0"' \
+        '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD: "90"' \
         '      AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES: "2"' \
         '      AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE: "20"' \
         '      AC_OLLAMA_CHAT_BUFF_ENABLE: "0"' \
