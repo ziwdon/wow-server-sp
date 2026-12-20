@@ -1,0 +1,28 @@
+diff --git a/data/sql/world/base/zz_local_skettis_orphan_cleanup.sql b/data/sql/world/base/zz_local_skettis_orphan_cleanup.sql
+new file mode 100644
+index 0000000..1e61fe1
+--- /dev/null
++++ b/data/sql/world/base/zz_local_skettis_orphan_cleanup.sql
+@@ -0,0 +1,22 @@
++-- Local patch (wow-server-sp): remove orphan rows left by core update
++-- 2026_11_21_01 (Skettis rebuild) and 2026_12_08_02 (game event 60).
++-- They re-insert creature_addon / smart_scripts / game_event_creature rows
++-- for Skettis creatures this module removes (zone_terokkar_forest.sql) or
++-- that do not exist on a world this module has edited, so every world-server
++-- start logged ~120 "does not exist" lines to Errors.log. The worldserver
++-- skips those rows anyway; deleting them changes no gameplay.
++-- Named zz_ so DBUpdater (file-name order) applies it after the core updates
++-- and after zone_terokkar_forest.sql. Idempotent: only rows whose creature
++-- does not exist are deleted, so a world where a spawn exists keeps its rows.
++
++DELETE ca FROM `creature_addon` ca
++LEFT JOIN `creature` c ON c.`guid` = ca.`guid`
++WHERE c.`guid` IS NULL AND ca.`guid` IN (75579,75603,75604,75605,75606,75607,75608,75609,75610,75611,75612,76656,76660,76661,76663,76664,76666,76667,76668,76669,76671,76672,79017,83238,86099,86115,86116,86117,86131,86133,132539,132540,132541,132542,132543,132544,132545,132546,132547,132548,132549,132550,132551,132552,132553,132554,132555,132556,132557,132558,132564,132565,132566,132567,132839,132840,132841,133904,133905,133906,133907);
++
++DELETE ss FROM `smart_scripts` ss
++LEFT JOIN `creature` c ON c.`guid` = -ss.`entryorguid`
++WHERE ss.`source_type` = 0 AND c.`guid` IS NULL AND ss.`entryorguid` IN (-75564,-75574,-75576,-75579,-75591,-75603,-75604,-75605,-75606,-75607,-75608,-75610,-75611,-75612,-76656,-76657,-76658,-76659,-76660,-76661,-76662,-76663,-76664,-76665,-76666,-76667,-76668,-76669,-76670,-76671,-76672,-76673,-76674,-76675,-76676,-132780,-132839,-132840,-132841,-132842);
++
++DELETE gec FROM `game_event_creature` gec
++LEFT JOIN `creature` c ON c.`guid` = gec.`guid`
++WHERE c.`guid` IS NULL AND gec.`guid` IN (125689,125691,125693,133917,133919,133920);
