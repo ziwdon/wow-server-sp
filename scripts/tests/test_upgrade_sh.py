@@ -3268,3 +3268,182 @@ def test_reset_of_patched_modules_is_confined_to_the_staging_checkout():
     assert '[ -L "$target" ] && die' in body
     stage = script[script.index("\ncmd_stage() {"):]
     assert stage.index('reset_patched_staging_modules "$src"') < stage.index('run "$SCRIPT_DIR/apply-local-patches.sh" "$src"')
+
+
+# ---------------------------------------------------------------------------
+# Files a local patch creates are untracked: switch_code sets them aside before
+# it moves a module, so a refreshed patch that creates the same file applies;
+# rollback puts the pre-upgrade versions back.
+
+CREATED = "data/sql/world/base/zz_local_cleanup.sql"
+
+
+def _creating_patch(tmp_path: Path, module_dir: Path, text: str, name: str) -> str:
+    """A patch that adds CREATED with `text` to module_dir's committed tree."""
+    scratch = tmp_path / f"create-{name}"
+    _git("clone", "-q", str(module_dir), str(scratch), cwd=tmp_path)
+    (scratch / CREATED).parent.mkdir(parents=True, exist_ok=True)
+    (scratch / CREATED).write_text(text)
+    _git("add", CREATED, cwd=scratch)
+    return _git("diff", "--cached", cwd=scratch) + "\n"
+
+
+def _refreshed_creating_patch(tmp_path: Path, steps: tuple, **facts):
+    """The live module holds the previous tooling's version of a file a local
+    patch created; this tooling's refreshed patch creates other content."""
+    tools, stack, bind, _ = _addendum_fixture(tmp_path)
+    _stub_verifier(tools)
+    for module in (tools / "patches").iterdir():
+        if module.name != "sql":
+            shutil.rmtree(module)
+    live = stack / "modules/mod-individual-progression"
+    (tools / "patches/mod-individual-progression").mkdir()
+    (tools / "patches/mod-individual-progression/0001-x.patch").write_text(
+        _creating_patch(tmp_path, live, "-- new\n", "new"))
+    state = _cutover_state(tmp_path, stack, steps, ADMIN_WAS_RUNNING="true", **facts)
+    (state / "repo-snapshot/scripts/patches/mod-individual-progression").mkdir(parents=True)
+    (state / "repo-snapshot/scripts/patches/mod-individual-progression/0001-x.patch").write_text(
+        _creating_patch(tmp_path, live, "-- old\n", "old"))
+    (live / CREATED).parent.mkdir(parents=True, exist_ok=True)
+    (live / CREATED).write_text("-- old\n")
+    (live / "local-notes.txt").write_text("not a patch file\n")  # untracked, no patch creates it
+    _stopped(tmp_path, "ac-worldserver", "ac-authserver")
+    _tool(bind, "mv")
+    _confined_rm(bind, tmp_path)
+    return tools, stack, bind, state, live
+
+
+def _confined_rm(bind: Path, root: Path) -> None:
+    """An rm that logs its call and removes only plain files under ROOT, so the
+    removal can be checked; anything else fails the run."""
+    real = shutil.which("rm")
+    _executable(bind / "rm", f'''#!/bin/bash
+echo "rm $*" >> "$UPGRADE_CALLS"
+for arg in "$@"; do
+    case "$arg" in -f|--) continue ;; -*) echo "confined rm: flag $arg" >&2; exit 2 ;; esac
+    case "$(readlink -m -- "$arg")" in "{root}"/*) ;; *) echo "confined rm: $arg" >&2; exit 2 ;; esac
+    [ -d "$arg" ] && {{ echo "confined rm: directory $arg" >&2; exit 2; }}
+done
+exec {real} "$@"
+''')
+
+
+def test_switch_code_sets_aside_a_file_the_previous_patch_created_so_the_refreshed_patch_applies(tmp_path):
+    tools, stack, bind, state, live = _refreshed_creating_patch(tmp_path, _before("switch_code"))
+    _stub_script(tools / "migrate-ac-env.sh", "migrate-ac-env.sh", rc=1)  # stop in switch_config
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes")
+    assert "STEP_switch_code=1" in (state / "state.env").read_text(), r.stdout + r.stderr
+    assert (live / CREATED).read_text() == "-- new\n"
+    assert (state / "patch-created/mod-individual-progression" / CREATED).read_text() == "-- old\n"
+    assert (live / "local-notes.txt").read_text() == "not a patch file\n"
+
+
+def test_a_resumed_switch_code_keeps_the_original_it_set_aside_first(tmp_path):
+    tools, stack, bind, state, live = _refreshed_creating_patch(tmp_path, _before("switch_code"))
+    _stub_script(tools / "migrate-ac-env.sh", "migrate-ac-env.sh", rc=1)
+    _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes")
+    text = (state / "state.env").read_text().replace("STEP_switch_code=1\n", "")
+    (state / "state.env").write_text(text)  # killed before its step marker
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes")
+    assert "STEP_switch_code=1" in (state / "state.env").read_text(), r.stdout + r.stderr
+    assert (live / CREATED).read_text() == "-- new\n"
+    assert (state / "patch-created/mod-individual-progression" / CREATED).read_text() == "-- old\n"
+
+
+def test_rollback_puts_back_the_file_the_previous_patch_created(tmp_path):
+    tools, stack, bind, state, live = _refreshed_creating_patch(
+        tmp_path, _before("switch_config"), SWITCH_CODE_STARTED="1")
+    _stub_script(tools / "restore-azerothcore.sh", "restore-azerothcore.sh")
+    saved = state / "patch-created/mod-individual-progression" / CREATED
+    saved.parent.mkdir(parents=True)
+    saved.write_text("-- old\n")
+    (state / "patch-created/.stashed-mod-individual-progression").write_text("")
+    (live / CREATED).write_text("-- new\n")  # as switch_code left it
+    r = _run(tmp_path, tools, stack, bind, "rollback", "--state", str(state), "--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (live / CREATED).read_text() == "-- old\n"
+    assert (live / "local-notes.txt").read_text() == "not a patch file\n"
+
+
+def test_rollback_removes_a_file_only_this_toolings_patch_created(tmp_path):
+    tools, stack, bind, state, live = _refreshed_creating_patch(
+        tmp_path, _before("switch_config"), SWITCH_CODE_STARTED="1")
+    _stub_script(tools / "restore-azerothcore.sh", "restore-azerothcore.sh")
+    (state / "patch-created").mkdir()
+    (state / "patch-created/.stashed-mod-individual-progression").write_text("")  # stashed, nothing was there
+    (live / CREATED).write_text("-- new\n")
+    r = _run(tmp_path, tools, stack, bind, "rollback", "--state", str(state), "--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (live / CREATED).exists()
+
+
+@pytest.mark.parametrize("facts", [
+    {"SWITCH_CODE_STARTED": "1"},                         # died in switch_code before this module
+    {"SWITCH_CODE_STARTED": "1", "STEP_switch_code": "1"},  # recorded by tooling without the set-aside
+])
+def test_rollback_keeps_the_original_when_the_module_was_never_set_aside(tmp_path, facts):
+    tools, stack, bind, state, live = _refreshed_creating_patch(tmp_path, _before("switch_config"), **facts)
+    _stub_script(tools / "restore-azerothcore.sh", "restore-azerothcore.sh")
+    r = _run(tmp_path, tools, stack, bind, "rollback", "--state", str(state), "--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (live / CREATED).read_text() == "-- old\n"
+    assert "no local-patch files were set aside" in r.stdout
+
+
+def test_switch_code_refuses_a_patch_created_path_that_is_a_symlink_before_switching_anything(tmp_path):
+    tools, stack, bind, state, live = _refreshed_creating_patch(tmp_path, _before("switch_code"))
+    (live / CREATED).unlink()
+    (live / CREATED).symlink_to(tmp_path / "elsewhere")
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes")
+    assert r.returncode == 1
+    assert "not a regular file" in r.stderr and "nothing was switched" in r.stderr
+    text = (state / "state.env").read_text()
+    assert "SWITCH_CODE_STARTED" not in text and "STEP_switch_code" not in text
+
+
+def test_switch_code_refuses_a_directory_on_the_path_that_leads_outside_the_module(tmp_path):
+    tools, stack, bind, state, live = _refreshed_creating_patch(tmp_path, _before("switch_code"))
+    shutil.rmtree(live / "data/sql/world/base")
+    (tmp_path / "outside").mkdir()
+    (live / "data/sql/world/base").symlink_to(tmp_path / "outside")
+    r = _run(tmp_path, tools, stack, bind, "cutover", "--state", str(state), "--yes")
+    assert r.returncode == 1
+    assert "leads outside" in r.stderr
+    assert "SWITCH_CODE_STARTED" not in (state / "state.env").read_text()
+
+
+def test_preflight_fails_on_a_patch_created_path_that_is_a_symlink(tmp_path):
+    tools, stack, bind, previous = _fixture(tmp_path)
+    for module in (tools / "patches").iterdir():
+        if module.name != "sql":
+            shutil.rmtree(module)
+    live = stack / "modules/mod-individual-progression"
+    (tools / "patches/mod-individual-progression").mkdir()
+    (tools / "patches/mod-individual-progression/0001-x.patch").write_text(
+        _creating_patch(tmp_path, live, "-- new\n", "new"))
+    (live / CREATED).parent.mkdir(parents=True, exist_ok=True)
+    (live / CREATED).symlink_to(tmp_path / "elsewhere")
+    r = _run(tmp_path, tools, stack, bind, "preflight", "--previous-repo-rev", previous)
+    assert "[FAIL] mod-individual-progression: refusing to move" in r.stdout, r.stdout + r.stderr
+
+
+def test_created_paths_cover_plain_empty_binary_renamed_and_crlf_patches():
+    patch = ("diff --git a/x/plain.sql b/x/plain.sql\r\nnew file mode 100644\r\nindex 0000000..1\r\n"
+             "--- /dev/null\r\n+++ b/x/plain.sql\r\n@@ -0,0 +1 @@\r\n+x\r\n"
+             "diff --git a/empty b/empty\nnew file mode 100644\nindex 0000000..e69de29\n"
+             "diff --git a/bin.dat b/bin.dat\nnew file mode 100644\nBinary files /dev/null and b/bin.dat differ\n"
+             "diff --git a/old.txt b/moved.txt\nsimilarity index 100%\nrename from old.txt\nrename to moved.txt\n"
+             "diff --git a/edited b/edited\nindex 1..2 100644\n--- a/edited\n+++ b/edited\n")
+    r = subprocess.run(["bash", "-c", 'source <(sed -n "/^created_paths_in_patch()/,/^}/p" "$0"); created_paths_in_patch',
+                        str(SCRIPTS_DIR / "upgrade-azerothcore.sh")], input=patch, capture_output=True, text=True)
+    assert r.stdout.split() == ["x/plain.sql", "empty", "bin.dat", "moved.txt"], r.stderr
+
+
+@pytest.mark.parametrize("path, ok", [
+    ("data/x.sql", True), ("../x", False), ("a/../x", False), ("/etc/x", False), ("a/./x", False),
+    ("a//x", False), ("a/*.sql", False), ('"a"', False), ("a\\b", False),
+])
+def test_patch_path_problem_rejects_unsafe_paths(tmp_path, path, ok):
+    r = subprocess.run(["bash", "-c", 'source <(sed -n "/^patch_path_problem()/,/^}/p" "$0"); patch_path_problem "$1" "$2"',
+                        str(SCRIPTS_DIR / "upgrade-azerothcore.sh"), str(tmp_path), path], capture_output=True, text=True)
+    assert (r.returncode == 0) == ok, r.stdout
