@@ -919,7 +919,7 @@ preflight_checks() {
     if cmp -s "$STACK_DIR/backup.sh" "$SCRIPT_DIR/backup.sh"; then
         check_ok "deployed backup.sh matches the repository"
     else
-        check_fail "deployed $STACK_DIR/backup.sh differs from scripts/backup.sh; deploy it first"
+        check_fail "deployed $STACK_DIR/backup.sh differs from scripts/backup.sh; deploy it first: install -m 0755 $SCRIPT_DIR/backup.sh $STACK_DIR/backup.sh"
     fi
     if crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' | grep -qF "$STACK_DIR/backup.sh"; then
         check_ok "nightly backup cron entry present"
