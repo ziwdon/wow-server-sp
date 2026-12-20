@@ -180,7 +180,12 @@ Paths are under the two stack roots `/opt/stacks/azerothcore/` (AC) and `/opt/st
 
 Live server history:
 - **2026-10 upgrade:** cut over on 2026-10-27 and finalized on 2026-11-04. Its rollback is gone.
-- **2026-12 bump (PR #59):** cut over to the current pins on 2026-12-20, state `~/azerothcore-upgrade/cutover-20261220T035026Z`. It is **not finalized**: `rollback --state` that dir still returns to the 2026-10 pins until `finalize`.
+- **2026-12 bump (PR #59):** cut over on 2026-12-20, state `~/azerothcore-upgrade/cutover-20261220T035026Z`. **Not finalized.**
+- **2026-12 AI bot chat (PR #60):** cut over on 2026-12-20 14:23–14:27 UTC with `--pin AC_OLLAMA_CHAT_ENABLE=1`, adding mod-ollama-chat, state `~/azerothcore-upgrade/cutover-20261220T142331Z`. **Not finalized.**
+
+Rolling back the AI chat cutover returns to four repos with the 2026-12 pins. Finalize it before, or together with, the bump's cutover.
+
+A tooling update that changes `scripts/backup.sh` (PR #60 did) makes preflight FAIL until the deployed copy is replaced: `install -m 0755 scripts/backup.sh /opt/stacks/azerothcore/backup.sh` (the installer's Phase 7 step; the preflight message prints it).
 
 A finalized cutover's `preupgrade` archive stays, but restoring it means rebuilding its revisions first.
 
