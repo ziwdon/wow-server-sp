@@ -19,11 +19,15 @@ set -euo pipefail
 #        thinking {type: "adaptive"}, no temperature
 #
 # It prints, per request, only: HTTP status, input/output tokens, visible reply
-# length and whether the reply was empty (on an HTTP error: Anthropic's error
+# length, whether the response carried a thinking block and whether the reply
+# was empty (on an HTTP error: Anthropic's error
 # type and up to 160 characters of its message, with the key and control
-# characters removed). Then a summary: how many replies
-# were empty and how much of the output went to thinking (output tokens not
-# accounted for by the visible text, estimated at ~4 characters per token).
+# characters removed). Then a summary: how many replies were empty and how
+# many responses carried a thinking block; only when some did, a rough share
+# of output tokens spent on thinking (output tokens not accounted for by the
+# visible text at ~4 characters per token, which undercounts short chat lines).
+# With ThinkMode off the second run (2026-12-20, after the patch) had 329
+# output tokens for 10 replies against 2565 before.
 # The first run (2026-12-20, auto shape, before the patch) measured a 94 %
 # thinking share, which is why ThinkMode = off is now sent explicitly.
 #
@@ -95,7 +99,7 @@ PROMPTS = [
      "WHICH IS: Grumpy: short-tempered veteran. Reply casually in under 15 words, as something you'd say in /say."),
 ]
 
-failures = empty = 0
+failures = empty = thought = 0
 out_total = visible_tokens = 0
 for i in range(count):
     label, prompt = PROMPTS[i % len(PROMPTS)]
@@ -132,7 +136,10 @@ for i in range(count):
         failures += 1
         print(f"{i + 1:2d} {label:15s} network error: {type(e).__name__}")
         continue
-    text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text").strip()
+    blocks = data.get("content", [])
+    text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+    thinking_block = any(b.get("type") in ("thinking", "redacted_thinking") for b in blocks)
+    thought += 1 if thinking_block else 0
     usage = data.get("usage", {})
     out = int(usage.get("output_tokens", 0))
     out_total += out
@@ -140,14 +147,18 @@ for i in range(count):
     if not text:
         empty += 1
     print(f"{i + 1:2d} {label:15s} HTTP {status} in={usage.get('input_tokens')} out={out} "
-          f"visible_chars={len(text)} empty={'YES' if not text else 'no'} stop={data.get('stop_reason')}")
+          f"visible_chars={len(text)} thinking={'yes' if thinking_block else 'no'} "
+          f"empty={'YES' if not text else 'no'} stop={data.get('stop_reason')}")
 
 answered = count - failures
 print()
-print(f"answered {answered}/{count}, empty replies {empty}, output tokens {out_total}")
-if out_total:
+print(f"answered {answered}/{count}, empty replies {empty}, replies with thinking {thought}, "
+      f"output tokens {out_total}")
+if out_total and thought:
+    # Rough: visible text at ~4 characters per token undercounts short chat
+    # lines (about 2 characters per token), so it is shown only when the
+    # responses really carried thinking blocks.
     thinking = max(0, out_total - visible_tokens)
-    print(f"estimated thinking share of output tokens: {100 * thinking // out_total}% "
-          f"(patch threshold in the design: ~50%)")
+    print(f"estimated thinking share of output tokens: {100 * thinking // out_total}% (rough)")
 raise SystemExit(0 if failures == 0 and empty == 0 else 1)
 PY
