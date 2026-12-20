@@ -6,6 +6,8 @@ it). The module's real build is exercised by redeploy-azerothcore.sh and the upg
 stage; these checks pin the line format (the admin's contract), where it is logged, and
 that the patch stays a clean CRLF diff of the one file so `git apply` keeps working.
 """
+import importlib.util
+import sys
 from pathlib import Path
 
 PATCH = (Path(__file__).resolve().parents[1] / "patches" / "mod-ollama-chat"
@@ -48,9 +50,15 @@ def test_usage_line_format_is_the_admins_contract():
 
 
 def test_admin_parser_matches_the_patch():
-    parser = ADMIN_PARSER.read_text()
-    assert r"\[Ollama Chat\] Usage \(model " in parser
-    assert r"\): input ([0-9]{1,12}), output ([0-9]{1,12}), cache write ([0-9]{1,12}), cache read ([0-9]{1,12})\.$" in parser
+    """The admin parses exactly what the patch's format string prints (stdlib-only module)."""
+    spec = importlib.util.spec_from_file_location("ai_chat_usage_under_test", ADMIN_PARSER)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses look their module up there
+    spec.loader.exec_module(module)
+    line = USAGE_FORMAT.strip('"').format("claude-haiku-5-5", 512, 40, 3, 18446744073709551615)
+    usage = module.parse_usage_line("2026-12-20_10:00:00 INFO " + line)
+    assert (usage.model, usage.input, usage.output, usage.cache_write, usage.cache_read) == (
+        "claude-haiku-5-5", 512, 40, 3, 18446744073709551615)
 
 
 def test_usage_is_logged_for_anthropic_2xx_before_content_parsing():

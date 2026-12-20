@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import io
+import json
 import logging
 import os
 from datetime import datetime, timedelta, timezone
@@ -643,7 +644,7 @@ def card_client():
 
 
 def _install_monitor(root: Path, docker_result, clock: Clock) -> acs.AiChatMonitor:
-    monitor = acs.AiChatMonitor(root, docker_factory=lambda: FakeDocker(docker_result), now=clock)
+    monitor = acs.AiChatMonitor(root, data_dir=root.parent / "data", docker_factory=lambda: FakeDocker(docker_result), now=clock)
     acs._monitor = monitor
     return monitor
 
@@ -711,7 +712,7 @@ def test_card_route_survives_docker_being_unreachable(tmp_path, card_client):
     def no_docker():
         raise RuntimeError("no socket")
 
-    acs._monitor = acs.AiChatMonitor(root, docker_factory=no_docker, now=Clock())
+    acs._monitor = acs.AiChatMonitor(root, data_dir=root.parent / "data", docker_factory=no_docker, now=Clock())
     response = card_client.get("/api/ai-chat/card")
     assert response.status_code == 200
     assert "Status unknown" in response.text
@@ -758,10 +759,73 @@ def test_lifespan_starts_and_stops_the_monitor(tmp_path, monkeypatch):
     monkeypatch.setattr(cloud_backup, "get_service", lambda: CloudStub())
     root = _ac_root(tmp_path)
     _planted_log(root)
-    monitor = acs.AiChatMonitor(root, docker_factory=lambda: FakeDocker(FakeContainer(_attrs(ENV_WITH_SECRET))))
+    monitor = acs.AiChatMonitor(root, data_dir=root.parent / "data", docker_factory=lambda: FakeDocker(FakeContainer(_attrs(ENV_WITH_SECRET))))
     acs._monitor = monitor
     with TestClient(app):
         assert app.state.ai_chat_monitor is monitor
         assert app.state.ai_chat_scanner is monitor.scanner
         assert monitor._task is not None
     assert monitor._task is None
+
+
+# --- token usage (ai_chat_usage) ---
+
+USAGE = "[Ollama Chat] Usage (model claude-haiku-5-5): input 512, output 40, cache write 0, cache read 0."
+
+
+def _usage_scanner(tmp_path, log):
+    from app.services.ai_chat_usage import UsageLedger
+
+    led = UsageLedger(tmp_path / "ai-chat-usage.json", Clock())
+    return acs.AiChatScanner(log, Clock(), ledger=led), led
+
+
+def test_usage_lines_are_not_failures():
+    assert acs.classify(USAGE) is None
+
+
+def test_scanner_feeds_usage_lines_to_the_ledger(tmp_path):
+    log = tmp_path / "Server.log"
+    write(log, FILLER, USAGE)
+    scanner, led = _usage_scanner(tmp_path, log)
+    scanner.tick(STARTED)
+    assert led.view().requests == 1
+    saved = json.loads((tmp_path / "ai-chat-usage.json").read_text())
+    assert saved["cursor"] == {"boot": STARTED, "offset": log.stat().st_size}
+    append(log, USAGE)  # no newline yet: not a complete line
+    scanner.tick(STARTED)
+    assert led.view().requests == 1
+    append(log, "\n")
+    scanner.tick(STARTED)
+    assert led.view().requests == 2
+    assert led.view().updated_at == T0
+    assert on(scanner).state == "ok"
+
+
+def test_an_admin_restart_does_not_recount_usage(tmp_path):
+    log = tmp_path / "Server.log"
+    write(log, FILLER, USAGE, USAGE)
+    scanner, _ = _usage_scanner(tmp_path, log)
+    scanner.tick(STARTED)
+    again, led = _usage_scanner(tmp_path, log)
+    again.tick(STARTED)
+    assert led.view().requests == 2
+    append(log, USAGE + "\n")
+    again.tick(STARTED)
+    assert led.view().requests == 3
+
+
+def test_a_truncated_log_counts_from_the_start_again(tmp_path):
+    log = tmp_path / "Server.log"
+    write(log, FILLER, FILLER, FILLER, USAGE)
+    scanner, led = _usage_scanner(tmp_path, log)
+    scanner.tick(STARTED)
+    write(log, USAGE)  # shorter: truncated within the same boot
+    scanner.tick(STARTED)
+    assert led.view().requests == 2
+
+
+def test_the_monitor_keeps_its_ledger_in_the_admin_data_dir(tmp_path):
+    monitor = acs.AiChatMonitor(tmp_path / "ac", data_dir=tmp_path / "data")
+    assert monitor.ledger.path == tmp_path / "data" / "ai-chat-usage.json"
+    assert monitor.scanner.ledger is monitor.ledger

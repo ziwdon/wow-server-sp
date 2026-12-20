@@ -53,6 +53,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from app.services.ai_chat_usage import FILE_NAME as USAGE_FILE_NAME
+from app.services.ai_chat_usage import UsageLedger, parse_usage_line
+
 log = logging.getLogger(__name__)
 
 WORLDSERVER = "ac-worldserver"
@@ -275,12 +278,16 @@ class AiChatScanner:
     """Incremental, truncate-aware reader of the current boot's ``Server.log``.
 
     Keeps only counts and the last classified failure. Thread-safe: ``tick`` runs on a
-    worker thread, ``snapshot`` on any thread.
+    worker thread, ``snapshot`` on any thread. With a ``ledger``, every complete usage line
+    (``ai_chat_usage``) is handed to it with the byte offset where the line ends.
     """
 
-    def __init__(self, log_path: Path, now: Callable[[], datetime] = utcnow) -> None:
+    def __init__(
+        self, log_path: Path, now: Callable[[], datetime] = utcnow, ledger: UsageLedger | None = None
+    ) -> None:
         self._path = Path(log_path)
         self._now = now
+        self.ledger = ledger
         self._lock = threading.Lock()
         self._started_at: str | None = None
         self._readable: bool | None = None  # None: never read
@@ -342,33 +349,51 @@ class AiChatScanner:
                     return
                 if (self._ino is not None and st.st_ino != self._ino) or st.st_size < self._offset:
                     self._reset()  # replaced or truncated
+                    if self.ledger is not None:
+                        self.ledger.file_reset(self._started_at or "")
                 self._ino = st.st_ino
                 want = min(st.st_size - self._offset, MAX_READ_BYTES)
                 data = b""
                 if want > 0:
                     handle.seek(self._offset)
                     data = handle.read(want)
+                read_from = self._offset
                 self._offset += len(data)
                 at_end = self._offset >= st.st_size
             self._readable = True
             self._read_detail = None
-            self._consume(data, self._now())
+            self._consume(data, self._now(), read_from)
             if at_end:
                 self._catching_up = False
+            if self.ledger is not None:
+                self.ledger.mark_scanned()
+                self.ledger.save()
 
-    def _consume(self, data: bytes, seen: datetime) -> None:
+    def _consume(self, data: bytes, seen: datetime, read_from: int = 0) -> None:
         if not data:
             return
+        # Byte offset in the file where the first chunk starts (the kept partial line first).
+        end = read_from - len(self._partial)
         chunks = (self._partial + data).split(b"\n")
         self._partial = chunks.pop()
+        skip_first = False
         if self._skip_partial and chunks:
-            chunks.pop(0)  # the rest of an over-long line whose start was dropped
+            skip_first = True  # the rest of an over-long line whose start was dropped
             self._skip_partial = False
         if len(self._partial) > MAX_PARTIAL_LINE_BYTES:
             self._partial = b""
             self._skip_partial = True
-        for raw in chunks:
-            self._observe(raw.decode("utf-8", errors="replace").rstrip("\r"), seen)
+        for index, raw in enumerate(chunks):
+            end += len(raw) + 1
+            if skip_first and index == 0:
+                continue
+            line = raw.decode("utf-8", errors="replace").rstrip("\r")
+            if self.ledger is not None:
+                usage = parse_usage_line(line)
+                if usage is not None:
+                    self.ledger.record(usage, self._started_at or "", end)
+                    continue
+            self._observe(line, seen)
 
     def _observe(self, line: str, seen: datetime) -> None:
         kind = line_kind(line)
@@ -521,12 +546,16 @@ class AiChatMonitor:
         self,
         ac_root: Path,
         *,
+        data_dir: Path | None = None,
         docker_factory: Callable[[], Any] = _docker_from_env,
         now: Callable[[], datetime] = utcnow,
         interval_seconds: int = SCAN_INTERVAL_SECONDS,
     ) -> None:
         self.ac_root = Path(ac_root)
-        self.scanner = AiChatScanner(self.ac_root / "logs" / "Server.log", now)
+        if data_dir is None:
+            data_dir = Path(os.environ.get("ADMIN_DATA_DIR", "/admin-data"))
+        self.ledger = UsageLedger(Path(data_dir) / USAGE_FILE_NAME, now)
+        self.scanner = AiChatScanner(self.ac_root / "logs" / "Server.log", now, ledger=self.ledger)
         self._docker_factory = docker_factory
         self.interval_seconds = interval_seconds
         self._task: asyncio.Task | None = None

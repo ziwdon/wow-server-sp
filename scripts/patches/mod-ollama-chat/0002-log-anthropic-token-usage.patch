@@ -1,5 +1,5 @@
 diff --git a/src/mod-ollama-chat_api.cpp b/src/mod-ollama-chat_api.cpp
-index c65500b..e8c91c6 100644
+index c65500b..e39324f 100644
 --- a/src/mod-ollama-chat_api.cpp
 +++ b/src/mod-ollama-chat_api.cpp
 @@ -531,6 +531,34 @@ namespace
@@ -7,7 +7,7 @@ index c65500b..e8c91c6 100644
      }
  
 +    // One line per billed Anthropic response, for the admin's monthly cost estimate
-+    // (local patch, wow-server-sp). Every 2xx answer is billed, also one whose content
++    // (local patch, wow-server-sp). Every HTTP 200 answer is billed, also one whose content
 +    // later fails to parse, so the caller logs it before ParseAnthropicBody. Returns an
 +    // empty string when the body is not JSON or carries no usage object. Only
 +    // non-negative integers are read; anything else counts as 0.
