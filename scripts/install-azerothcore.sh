@@ -3065,7 +3065,8 @@ services:
       # Off on a fresh install. To turn it on: write the key file (see env_file
       # above), then set OllamaChat.Enable = 1 in the admin app's Settings and
       # Apply. Temperature 1.0 is required by the model (any other value: HTTP
-      # 400); ThinkMode off stops the module asking for a thinking budget.
+      # 400); ThinkMode off sends thinking {type: disabled} (local patch:
+      # Claude Haiku 5.5 thinks by default and would spend the reply on it).
       # Replies only in /say, party and when named; spend is capped by
       # MaxConcurrentQueries/RateLimit here and by the Anthropic Console limit.
       AC_OLLAMA_CHAT_ENABLE: "0"

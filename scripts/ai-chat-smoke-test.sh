@@ -13,13 +13,15 @@ set -euo pipefail
 # ChatPromptTemplate and RandomChatterPromptTemplate:
 #   off  (this server's setting): max_tokens 1024, temperature 1.0,
 #        thinking {type: "disabled"}
-#   auto: max_tokens 1024, temperature 1.0, no thinking field (the model's own
-#        default; Claude Haiku 5.5 then thinks)
+#   auto: max_tokens 1024 + 1024 = 2048, temperature 1.0, no thinking field
+#        (the model's own default; Claude Haiku 5.5 then thinks)
 #   on:  max_tokens 1024 + max(1024, ReasoningTokenReserve 512) = 2048,
 #        thinking {type: "adaptive"}, no temperature
 #
 # It prints, per request, only: HTTP status, input/output tokens, visible reply
-# length and whether the reply was empty. Then a summary: how many replies
+# length and whether the reply was empty (on an HTTP error: Anthropic's error
+# type and up to 160 characters of its message, with the key and control
+# characters removed). Then a summary: how many replies
 # were empty and how much of the output went to thinking (output tokens not
 # accounted for by the visible text, estimated at ~4 characters per token).
 # The first run (2026-12-20, auto shape, before the patch) measured a 94 %
@@ -102,6 +104,8 @@ for i in range(count):
     if think_mode == "on":
         request["max_tokens"] = 1024 + max(1024, 512)
         request["thinking"] = {"type": "adaptive"}
+    elif think_mode == "auto":
+        request["max_tokens"] = 1024 + max(1024, 0)
     else:
         if think_mode == "off":
             request["thinking"] = {"type": "disabled"}
@@ -116,7 +120,9 @@ for i in range(count):
         failures += 1
         try:
             err = json.loads(e.read()).get("error", {})
-            msg = f"{err.get('type', '')}: {str(err.get('message', ''))[:160]}"
+            text = str(err.get("message", "")).replace(key, "[key]")
+            text = "".join(c if c.isprintable() else " " for c in text)[:160]
+            msg = f"{err.get('type', '')}: {text}"
         except Exception:
             msg = ""
         print(f"{i + 1:2d} {label:15s} HTTP {e.code} {msg}")

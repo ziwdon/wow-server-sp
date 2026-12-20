@@ -39,7 +39,7 @@ In the installer's `docker-compose.override.yml` heredoc (and, for a live server
 | `AC_OLLAMA_CHAT_URL` | `https://api.anthropic.com/v1/messages` | local Ollama | Endpoint |
 | `AC_OLLAMA_CHAT_MODEL` | `claude-haiku-5-5` | `llama3.2:1b` | Model |
 | `AC_OLLAMA_CHAT_TEMPERATURE` | `1.0` | `0.8` | Haiku 5.5 rejects any other value: **every request would fail with HTTP 400** |
-| `AC_OLLAMA_CHAT_THINK_MODE` | `off` | `auto` | With this repo's patch (`scripts/patches/mod-ollama-chat/0001-anthropic-thinking-follows-think-mode.patch`) `off` sends `thinking: {type: "disabled"}`: no hidden reasoning, so the whole 1024-token reply budget is the answer. `auto` sends no thinking field, so Claude Haiku 5.5 thinks by its own default (94 % of output tokens in the 2026-12-20 smoke test, with a risk of empty replies). `on` asks for adaptive thinking and widens the reply budget to 2048. Editable in Settings; Apply recreates the world server |
+| `AC_OLLAMA_CHAT_THINK_MODE` | `off` | `auto` | With this repo's patch (`scripts/patches/mod-ollama-chat/0001-anthropic-thinking-follows-think-mode.patch`) `off` sends `thinking: {type: "disabled"}`: no hidden reasoning, so the whole 1024-token reply budget is the answer. `auto` sends no thinking field, so Claude Haiku 5.5 thinks by its own default (94 % of output tokens in the 2026-12-20 smoke test); the patch widens its reply budget to 2048 for that. `on` asks for adaptive thinking (a fixed thinking budget on Claude older than 4.6, learned from the first 400) with the same 2048 budget. Editable in Settings; Apply recreates the world server |
 | `AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL` | `0` | `60` | No replies in General/Trade |
 | `AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD` | `0` | `70` | No replies in guild chat |
 | `AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES` | `2` | `0` (unlimited) | No bursts |
@@ -89,11 +89,11 @@ Every `OllamaChat.*` key (about 330) is editable on the admin Settings page (sou
 # default key file /opt/stacks/azerothcore/secrets/ollama-chat.env, model claude-haiku-5-5, 10 requests (1–50)
 ```
 
-- Sends N real, **billed** requests (default 10, about $0.05; it asks `Type yes` first unless `--yes`) with the module's exact request shape (`max_tokens` 1024, one user message, `temperature` 1.0, no thinking field) and two prompts built from the module's own templates. It never touches the AzerothCore stack. Only the owner runs it — an assistant never does, because it is billed and needs the key.
+- Sends N real, **billed** requests (default 10, well under $0.01; it asks `Type yes` first unless `--yes`) with the patched module's exact request shape for the chosen ThinkMode (default `off`: `max_tokens` 1024, one user message, `temperature` 1.0, `thinking: {type: "disabled"}`; `auto`: no thinking field and `max_tokens` 2048; `on`: adaptive thinking, `max_tokens` 2048, no temperature) and two prompts built from the module's own templates. It never touches the AzerothCore stack. Only the owner runs it — an assistant never does, because it is billed and needs the key.
 - The key is read from the key file by Python; it is never on a command line and never printed.
 - Output per request: HTTP status, input/output tokens, visible reply length, `empty=YES|no`, stop reason. Summary: answered N/N, empty replies, total output tokens and `estimated thinking share of output tokens: P% (patch threshold in the design: ~50%)` (output tokens not explained by the visible text, at ~4 characters per token).
 - Exit code: 0 = every request answered with text; 1 = any failure or empty reply; 2 = usage error or cancelled.
-- **Thinking threshold:** if the thinking share is over about 50 %, or any reply comes back empty, the design adds a small local patch that turns thinking off for this provider (not shipped yet). Report the result to whoever maintains the repo. A 401 means the key is wrong; a 400 usually means a wrong model id.
+- **Thinking:** the first run (2026-12-20, before the patch, `auto` shape) measured 94 % of output tokens on hidden thinking, so this repo ships a local patch that sends `thinking: {type: "disabled"}` under `ThinkMode = off`. A run with the default `--think-mode off` should show a share near 0 %. Before switching `OllamaChat.Model`, run `--model <id> --think-mode off --count 1`: a 400 that names thinking means that model cannot turn thinking off (the module then learns it and sends no thinking field for that model). A 401 means the key is wrong; a 400 usually means a wrong model id.
 
 ## Dashboard: AI Chat Card
 

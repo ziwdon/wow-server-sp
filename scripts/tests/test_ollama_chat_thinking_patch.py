@@ -26,18 +26,46 @@ def test_patch_lines_keep_upstreams_crlf_endings():
     assert all(line.endswith(b"\r") for line in added)
 
 
-def test_off_is_sent_as_disabled_on_as_adaptive_and_budget_tokens_is_gone():
-    text = PATCH.read_text()
+def test_off_is_sent_as_disabled_and_on_as_adaptive():
     added = "\n".join(line.decode() for line in _added_lines())
     assert 'request["thinking"] = { { "type", "disabled" } };' in added
     assert 'request["thinking"] = { { "type", "adaptive" } };' in added
-    removed = [line for line in text.splitlines() if line.startswith("-") and not line.startswith("---")]
-    assert any("budget_tokens" in line for line in removed)
-    assert "\"budget_tokens\"" not in added  # a comment may still name it
+    # adaptive is the default for "on"; the fixed budget only after a model rejected it.
+    guard = added.index("if (AnthropicModelIn(g_adaptiveRejectedModels, cfg.model))")
+    assert guard < added.index('{ "budget_tokens", budget }') < added.index('{ { "type", "adaptive" } }')
 
 
-def test_a_rejected_disable_is_learned_once_and_reset_on_config_reload():
+def test_rejections_are_learned_per_model_and_reset_on_config_reload():
     added = "\n".join(line.decode() for line in _added_lines())
-    assert "g_thinkingDisableRejected.store(true);" in added
-    assert "g_thinkingDisableRejected.store(false);" in added
-    assert 'find("thinking")' in added
+    for name in ("g_disableRejectedModels", "g_adaptiveRejectedModels"):
+        assert f"AnthropicNoteModel({name}, cfg.model)" in added
+        assert f"{name}.clear();" in added
+    # Both retries are gated on Anthropic and HTTP 400, and on what was sent.
+    assert "cfg.provider == OllamaProvider::Anthropic && r.status == 400" in added
+    assert 'req.wanted && lower.find("adaptive")' in added
+    assert "!req.wanted && AnthropicThinkingOff()" in added
+    assert 'lower.find("disabled")' in added
+
+
+def test_disabled_follows_off_or_the_latency_guard_and_other_requests_get_headroom():
+    added = "\n".join(line.decode() for line in _added_lines())
+    assert "OllamaThinkPolicy::Off ||\r\n" in added or "OllamaThinkPolicy::Off ||" in added
+    assert "OllamaCapability_ThinkDisabledByLatency()" in added
+    assert "if (!sendDisabled)" in added
+    # Older models fall back to a fixed budget once they reject adaptive.
+    assert 'request["thinking"] = { { "type", "enabled" }, { "budget_tokens", budget } };' in added
+
+
+def test_the_anthropic_retry_runs_before_the_ollama_effort_level_self_heal():
+    text = PATCH.read_text()
+    assert text.index("Anthropic thinking rejections") < text.index("Ollama would not take a string reasoning level")
+
+
+def test_the_smoke_test_sends_the_patched_shapes():
+    smoke = (Path(__file__).resolve().parents[1] / "ai-chat-smoke-test.sh").read_text()
+    assert 'request["thinking"] = {"type": "disabled"}' in smoke
+    assert 'request["thinking"] = {"type": "adaptive"}' in smoke
+    assert 'request["max_tokens"] = 1024 + max(1024, 512)' in smoke
+    assert 'request["max_tokens"] = 1024 + max(1024, 0)' in smoke
+    assert 'THINK_MODE=off' in smoke
+    assert '.replace(key, "[key]")' in smoke
