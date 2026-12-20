@@ -1032,9 +1032,22 @@ verify_managed_env_vars_bound_in_worldserver() {
         AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES
         AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE
         AC_OLLAMA_CHAT_BUFF_ENABLE
+        AC_OLLAMA_CHAT_ENABLE_WHISPER_REPLIES
+        AC_OLLAMA_CHAT_DISABLE_REPLIES_IN_COMBAT
+        AC_OLLAMA_CHAT_BLACKLIST_COMMANDS
+        AC_OLLAMA_CHAT_ENABLE_RPPERSONALITIES
+        AC_OLLAMA_CHAT_WORKER_THREADS
+        AC_OLLAMA_CHAT_RANDOM_CHATTER_REAL_PLAYER_DISTANCE
+        AC_OLLAMA_CHAT_NUM_PREDICT
+        AC_OLLAMA_CHAT_HTTP_TIMEOUT_SECONDS
+        AC_OLLAMA_CHAT_ENABLE_CHAT_BOT_SNAPSHOT_TEMPLATE
+        AC_OLLAMA_CHAT_MAX_CONVERSATION_HISTORY
+        AC_OLLAMA_CHAT_MEMORY_HISTORY_TOKEN_LIMIT
+        AC_OLLAMA_CHAT_EVENT_TYPE_GOT_ITEM__CHANCE
         AC_PLAYERBOTS_ENABLE_BROADCASTS
         AC_PLAYERBOTS_RANDOM_BOT_TALK
         AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS
+        AC_PLAYERBOTS_GUILD_REPLIES_RATE
     )
 
     # AC_PLAYERBOTS_DATABASE_INFO is excluded: it sets a connection-string
@@ -3075,16 +3088,35 @@ services:
       AC_OLLAMA_CHAT_MODEL: "claude-haiku-5-5"
       AC_OLLAMA_CHAT_TEMPERATURE: "1.0"
       AC_OLLAMA_CHAT_THINK_MODE: "off"
-      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL: "0"
+      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL: "10"
       AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD: "0"
       AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES: "2"
       AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE: "20"
       AC_OLLAMA_CHAT_BUFF_ENABLE: "0"
+      # Tuning (2026-12-20 review, docs/ai-chat-settings-review): whispers and
+      # bots in combat answer; the command blacklist keeps only real bot
+      # commands and addon prefixes (the dist list also eats "who/do/go/help...");
+      # WorkerThreads is the real concurrency (MaxConcurrentQueries is ignored
+      # while WorkerThreads is set); RP personalities, situation snapshot and
+      # long-term memory (12 exchanges, condensed past ~250 tokens) are on.
+      AC_OLLAMA_CHAT_ENABLE_WHISPER_REPLIES: "1"
+      AC_OLLAMA_CHAT_DISABLE_REPLIES_IN_COMBAT: "0"
+      AC_OLLAMA_CHAT_BLACKLIST_COMMANDS: "autogear,talents,reset botAI,summon,release,revive,leave,attack,follow,flee,stay,runaway,grind,disperse,give leader,cast,reset,ss,trainer,rti,rtsc,ll,e,ue,nc,destroy,s,b,bank,gb,u,co,ELVUI_VERSIONCHK,Asked,DPSMate_,LibGroupTalents,BLT,oRA3,Skada,HealBot,hbComms,questie,pfQuest,DBMv4-Ver,BWVQ3,reset ai,tank,offtank,healer,cc,defensive,aggressive,stance,formation,rpg,attackers,reset instances,pos,tele,teleport,homebind,unfollow,invite,uninvite,reset talents,ah,ahscan,ahbid,ahbuy,ahsell,ahcancel,reset spells,unlearn,uncast,use,followleader,stayleader,moveleader,reset path,reset state,reset all,reset dungeon,reset raid,zone info,LHC40,RECOUNT,GTFO_v,Altoholic,DS_,DataStore"
+      AC_OLLAMA_CHAT_ENABLE_RPPERSONALITIES: "1"
+      AC_OLLAMA_CHAT_WORKER_THREADS: "2"
+      AC_OLLAMA_CHAT_RANDOM_CHATTER_REAL_PLAYER_DISTANCE: "80"
+      AC_OLLAMA_CHAT_NUM_PREDICT: "256"
+      AC_OLLAMA_CHAT_HTTP_TIMEOUT_SECONDS: "30"
+      AC_OLLAMA_CHAT_ENABLE_CHAT_BOT_SNAPSHOT_TEMPLATE: "1"
+      AC_OLLAMA_CHAT_MAX_CONVERSATION_HISTORY: "12"
+      AC_OLLAMA_CHAT_MEMORY_HISTORY_TOKEN_LIMIT: "250"
+      AC_OLLAMA_CHAT_EVENT_TYPE_GOT_ITEM__CHANCE: "25"
       # mod-playerbots' canned chatter (loot/quest broadcasts, say/yell/LFG
       # lines, dungeon suggestions) is silenced.
       AC_PLAYERBOTS_ENABLE_BROADCASTS: "0"
       AC_PLAYERBOTS_RANDOM_BOT_TALK: "0"
       AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS: "0"
+      AC_PLAYERBOTS_GUILD_REPLIES_RATE: "0"
 
       # ----- progression rate overrides -----
 
@@ -3199,14 +3231,27 @@ EOF
         '      AC_OLLAMA_CHAT_MODEL: "claude-haiku-5-5"' \
         '      AC_OLLAMA_CHAT_TEMPERATURE: "1.0"' \
         '      AC_OLLAMA_CHAT_THINK_MODE: "off"' \
-        '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL: "0"' \
+        '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL: "10"' \
         '      AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD: "0"' \
         '      AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES: "2"' \
         '      AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE: "20"' \
         '      AC_OLLAMA_CHAT_BUFF_ENABLE: "0"' \
+        '      AC_OLLAMA_CHAT_ENABLE_WHISPER_REPLIES: "1"' \
+        '      AC_OLLAMA_CHAT_DISABLE_REPLIES_IN_COMBAT: "0"' \
+        '      AC_OLLAMA_CHAT_BLACKLIST_COMMANDS: "autogear,talents,reset botAI,summon,release,revive,leave,attack,follow,flee,stay,runaway,grind,disperse,give leader,cast,reset,ss,trainer,rti,rtsc,ll,e,ue,nc,destroy,s,b,bank,gb,u,co,ELVUI_VERSIONCHK,Asked,DPSMate_,LibGroupTalents,BLT,oRA3,Skada,HealBot,hbComms,questie,pfQuest,DBMv4-Ver,BWVQ3,reset ai,tank,offtank,healer,cc,defensive,aggressive,stance,formation,rpg,attackers,reset instances,pos,tele,teleport,homebind,unfollow,invite,uninvite,reset talents,ah,ahscan,ahbid,ahbuy,ahsell,ahcancel,reset spells,unlearn,uncast,use,followleader,stayleader,moveleader,reset path,reset state,reset all,reset dungeon,reset raid,zone info,LHC40,RECOUNT,GTFO_v,Altoholic,DS_,DataStore"' \
+        '      AC_OLLAMA_CHAT_ENABLE_RPPERSONALITIES: "1"' \
+        '      AC_OLLAMA_CHAT_WORKER_THREADS: "2"' \
+        '      AC_OLLAMA_CHAT_RANDOM_CHATTER_REAL_PLAYER_DISTANCE: "80"' \
+        '      AC_OLLAMA_CHAT_NUM_PREDICT: "256"' \
+        '      AC_OLLAMA_CHAT_HTTP_TIMEOUT_SECONDS: "30"' \
+        '      AC_OLLAMA_CHAT_ENABLE_CHAT_BOT_SNAPSHOT_TEMPLATE: "1"' \
+        '      AC_OLLAMA_CHAT_MAX_CONVERSATION_HISTORY: "12"' \
+        '      AC_OLLAMA_CHAT_MEMORY_HISTORY_TOKEN_LIMIT: "250"' \
+        '      AC_OLLAMA_CHAT_EVENT_TYPE_GOT_ITEM__CHANCE: "25"' \
         '      AC_PLAYERBOTS_ENABLE_BROADCASTS: "0"' \
         '      AC_PLAYERBOTS_RANDOM_BOT_TALK: "0"' \
-        '      AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS: "0"'
+        '      AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS: "0"' \
+        '      AC_PLAYERBOTS_GUILD_REPLIES_RATE: "0"'
     do
         if ! grep -qFx "$expected" docker-compose.override.yml; then
             echo "ERROR: Missing expected worldserver performance override: $expected"
@@ -3365,9 +3410,22 @@ if should_run_phase "2.6"; then
         AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES \
         AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE \
         AC_OLLAMA_CHAT_BUFF_ENABLE \
+        AC_OLLAMA_CHAT_ENABLE_WHISPER_REPLIES \
+        AC_OLLAMA_CHAT_DISABLE_REPLIES_IN_COMBAT \
+        AC_OLLAMA_CHAT_BLACKLIST_COMMANDS \
+        AC_OLLAMA_CHAT_ENABLE_RPPERSONALITIES \
+        AC_OLLAMA_CHAT_WORKER_THREADS \
+        AC_OLLAMA_CHAT_RANDOM_CHATTER_REAL_PLAYER_DISTANCE \
+        AC_OLLAMA_CHAT_NUM_PREDICT \
+        AC_OLLAMA_CHAT_HTTP_TIMEOUT_SECONDS \
+        AC_OLLAMA_CHAT_ENABLE_CHAT_BOT_SNAPSHOT_TEMPLATE \
+        AC_OLLAMA_CHAT_MAX_CONVERSATION_HISTORY \
+        AC_OLLAMA_CHAT_MEMORY_HISTORY_TOKEN_LIMIT \
+        AC_OLLAMA_CHAT_EVENT_TYPE_GOT_ITEM__CHANCE \
         AC_PLAYERBOTS_ENABLE_BROADCASTS \
         AC_PLAYERBOTS_RANDOM_BOT_TALK \
-        AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS
+        AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS \
+        AC_PLAYERBOTS_GUILD_REPLIES_RATE
     do
         if ! grep -qF "${var}" "$COMPOSE_EFFECTIVE"; then
             echo "MISSING env var: ${var}"

@@ -107,7 +107,7 @@ KEY_LINE = re.compile(r"^( *)([A-Za-z0-9_.-]+|\"[^\"]*\"|'[^']*')[ \t]*:(?:[ \t]
 ENV_KEY = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 # Written inside YAML double quotes, and Compose interpolates `$`: no quote,
 # backslash, `$`, space or control character.
-ENV_VALUE = re.compile(r"^[A-Za-z0-9._,:/@%+=~?&-]*$")
+ENV_VALUE = re.compile(r"^(?:[A-Za-z0-9._,:/@%+=~?&-]+(?: [A-Za-z0-9._,:/@%+=~?&-]+)*)?$")  # inner single spaces (e.g. a command list)
 SERVICE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -340,7 +340,7 @@ def ensure_env(doc, spec, notes, changes):
     key, sep, value = spec.partition("=")
     if not sep or not ENV_KEY.match(key) or not ENV_VALUE.match(value):
         raise Refused(f"invalid --env {spec!r} (expected KEY=VALUE; KEY upper-case, VALUE without quotes, "
-                      "backslashes, $ or spaces)")
+                      "backslashes, $, leading/trailing or double spaces)")
     header, c, i, end = doc.key(ENV_SERVICE, "environment")
     if i is None:
         raise Refused(f"{ENV_SERVICE} has no environment mapping; refusing to guess its layout")

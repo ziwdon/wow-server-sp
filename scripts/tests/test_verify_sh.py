@@ -662,6 +662,19 @@ AI_CHAT_VARS = (
     "AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD", "AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES",
     "AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE", "AC_OLLAMA_CHAT_BUFF_ENABLE",
     "AC_PLAYERBOTS_ENABLE_BROADCASTS", "AC_PLAYERBOTS_RANDOM_BOT_TALK", "AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS",
+    "AC_OLLAMA_CHAT_ENABLE_WHISPER_REPLIES",
+    "AC_OLLAMA_CHAT_DISABLE_REPLIES_IN_COMBAT",
+    "AC_OLLAMA_CHAT_BLACKLIST_COMMANDS",
+    "AC_OLLAMA_CHAT_ENABLE_RPPERSONALITIES",
+    "AC_OLLAMA_CHAT_WORKER_THREADS",
+    "AC_OLLAMA_CHAT_RANDOM_CHATTER_REAL_PLAYER_DISTANCE",
+    "AC_OLLAMA_CHAT_NUM_PREDICT",
+    "AC_OLLAMA_CHAT_HTTP_TIMEOUT_SECONDS",
+    "AC_OLLAMA_CHAT_ENABLE_CHAT_BOT_SNAPSHOT_TEMPLATE",
+    "AC_OLLAMA_CHAT_MAX_CONVERSATION_HISTORY",
+    "AC_OLLAMA_CHAT_MEMORY_HISTORY_TOKEN_LIMIT",
+    "AC_OLLAMA_CHAT_EVENT_TYPE_GOT_ITEM__CHANCE",
+    "AC_PLAYERBOTS_GUILD_REPLIES_RATE",
 )
 AI_CHAT_CONF = (
     "OllamaChat.Enable = 1\nOllamaChat.Provider = ollama\nOllamaChat.Url = x\nOllamaChat.Model = m\n"
@@ -669,6 +682,19 @@ AI_CHAT_CONF = (
     "OllamaChat.PlayerReplyChance.Guild = 70\nOllamaChat.MaxConcurrentQueries = 0\n"
     "OllamaChat.RateLimit.GlobalPerMinute = 40\nOllamaChat.Buff.Enable = 1\nOllamaChat.ApiKey =\n"
     "Playerbots.EnableBroadcasts = 1\nPlayerbots.RandomBotTalk = 1\nPlayerbots.RandomBotSuggestDungeons = 1\n"
+    "OllamaChat.EnableWhisperReplies = 7\n"
+    "OllamaChat.DisableRepliesInCombat = 7\n"
+    "OllamaChat.BlacklistCommands = 7\n"
+    "OllamaChat.EnableRPPersonalities = 7\n"
+    "OllamaChat.WorkerThreads = 7\n"
+    "OllamaChat.RandomChatterRealPlayerDistance = 7\n"
+    "OllamaChat.NumPredict = 7\n"
+    "OllamaChat.HttpTimeoutSeconds = 7\n"
+    "OllamaChat.EnableChatBotSnapshotTemplate = 7\n"
+    "OllamaChat.MaxConversationHistory = 7\n"
+    "OllamaChat.Memory.HistoryTokenLimit = 7\n"
+    "OllamaChat.EventTypeGotItem_Chance = 7\n"
+    "Playerbots.GuildRepliesRate = 7\n"
 )
 
 

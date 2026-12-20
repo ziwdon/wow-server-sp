@@ -18,7 +18,7 @@ Only module defaults that matter here are listed; everything not in "Settings th
 | A human names a bot, or keeps talking to a bot that just answered | That bot at 95 %, without the pacing cooldowns | `DirectAddressReplyChance = 95`, `Cooldown.ConversationWindowSeconds = 180` |
 | Party / raid chat | 90 %; a party of 5 or fewer counts as direct address (no pacing) | `PlayerReplyChance.Party = 90`, `Cooldown.DirectAddressGroupSize = 5` |
 | Whispers | **Not answered** — a whisper to your own bot is a playerbot command | `EnableWhisperReplies = 0` (default, kept) |
-| General / Trade / other custom channels, guild chat | Not answered unless a bot is named or already in conversation with you (then 95 %) | `PlayerReplyChance.Channel = 0`, `PlayerReplyChance.Guild = 0` (installer; module defaults 60 / 70) |
+| General / Trade / other custom channels, guild chat | General/Trade: 10 % unless a bot is named or already in conversation with you (then 95 %); guild: only when named | `PlayerReplyChance.Channel = 10`, `PlayerReplyChance.Guild = 0` (installer; module defaults 60 / 70) |
 | Unprompted chatter | Bots near a human start lines on their own | `EnableRandomChatter = 1` (human within 200 yd, `RandomChatterRealPlayerDistance`) |
 | Reactions to kills, loot, level-ups, deaths, … | Bots near the event | `EnableEventChatter = 1` (human within 40 yd, `EventChatterRealPlayerDistance`) |
 | Guild ambience and guild-event comments | Bots in a guild with a human online | `EnableGuildRandomAmbientChatter = 1`, `EnableGuildEventChatter = 1` |
@@ -40,14 +40,27 @@ In the installer's `docker-compose.override.yml` heredoc (and, for a live server
 | `AC_OLLAMA_CHAT_MODEL` | `claude-haiku-5-5` | `llama3.2:1b` | Model |
 | `AC_OLLAMA_CHAT_TEMPERATURE` | `1.0` | `0.8` | Haiku 5.5 rejects any other value: **every request would fail with HTTP 400** |
 | `AC_OLLAMA_CHAT_THINK_MODE` | `off` | `auto` | With this repo's patch (`scripts/patches/mod-ollama-chat/0001-anthropic-thinking-follows-think-mode.patch`) `off` sends `thinking: {type: "disabled"}`: no hidden reasoning, so the whole 1024-token reply budget is the answer. `auto` sends no thinking field, so Claude Haiku 5.5 thinks by its own default (94 % of output tokens in the 2026-12-20 smoke test); the patch widens its reply budget to 2048 for that. `on` asks for adaptive thinking (a fixed thinking budget on Claude older than 4.6, learned from the first 400) with the same 2048 budget. Editable in Settings; Apply recreates the world server |
-| `AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL` | `0` | `60` | No replies in General/Trade |
+| `AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL` | `10` | `60` | Occasional replies in General/Trade without naming a bot (named = always considered) |
 | `AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD` | `0` | `70` | No replies in guild chat |
-| `AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES` | `2` | `0` (unlimited) | No bursts |
+| `AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES` | `2` | `0` (unlimited) | Ignored while `WorkerThreads` > 0 (it is); kept for a WorkerThreads=0 setup |
 | `AC_OLLAMA_CHAT_RATE_LIMIT_GLOBAL_PER_MINUTE` | `20` | `40` | Hard ceiling on bot messages (and spend) per minute |
 | `AC_OLLAMA_CHAT_BUFF_ENABLE` | `0` | `1` | No buffing passers-by |
+| `AC_OLLAMA_CHAT_ENABLE_WHISPER_REPLIES` | `1` | `0` | Bots answer whispers |
+| `AC_OLLAMA_CHAT_DISABLE_REPLIES_IN_COMBAT` | `0` | `1` | A message to a fighting bot is dropped, not queued; answer anyway |
+| `AC_OLLAMA_CHAT_BLACKLIST_COMMANDS` | 90 entries | ~250 entries | Case-sensitive **prefix** match: a message starting with an entry gets no AI reply (the bot still obeys the command). The dist list also holds everyday words (`who`, `do`, `go`, `help`, `talk`, …) that swallowed normal chat; the trimmed list keeps bot commands and addon prefixes |
+| `AC_OLLAMA_CHAT_ENABLE_RPPERSONALITIES` | `1` | `0` | Each bot gets a stable random personality (stored in `mod_ollama_chat_personality`; kept across restarts) |
+| `AC_OLLAMA_CHAT_WORKER_THREADS` | `2` | `4` | The real concurrency limit (2 requests at a time) |
+| `AC_OLLAMA_CHAT_RANDOM_CHATTER_REAL_PLAYER_DISTANCE` | `80` | `200.0` | Ambient chatter only near a human (80 yd instead of 200) |
+| `AC_OLLAMA_CHAT_NUM_PREDICT` | `256` | `0` | Caps billed output; replies are cut to `MaxReplyLength` (240 chars) anyway, never split |
+| `AC_OLLAMA_CHAT_HTTP_TIMEOUT_SECONDS` | `30` | `120` | A stuck request frees its worker after 30 s |
+| `AC_OLLAMA_CHAT_ENABLE_CHAT_BOT_SNAPSHOT_TEMPLATE` | `1` | `0` | Prompt carries the bot's situation (zone, group, target, …) |
+| `AC_OLLAMA_CHAT_MAX_CONVERSATION_HISTORY` | `12` | `5` | Verbatim exchanges kept per bot and player |
+| `AC_OLLAMA_CHAT_MEMORY_HISTORY_TOKEN_LIMIT` | `250` | `1500` | Condense history into long-term memories at ~250 tokens (≈ 5–10 exchanges). The default never triggers: 5 exchanges never reach 1500. Condensing clears the verbatim history; too low a value makes it happen every couple of lines |
+| `AC_OLLAMA_CHAT_EVENT_TYPE_GOT_ITEM__CHANCE` | `25` | `65` | Fewer "nice loot" comments (fires on green items too). Double underscore is AC's real derivation of `EventTypeGotItem_Chance` |
 | `AC_PLAYERBOTS_ENABLE_BROADCASTS` | `0` | `1` | Silence loot/quest/level-up announcements |
 | `AC_PLAYERBOTS_RANDOM_BOT_TALK` | `0` | `1` | Silence canned say/yell/General/LFG lines |
 | `AC_PLAYERBOTS_RANDOM_BOT_SUGGEST_DUNGEONS` | `0` | `1` | Silence dungeon suggestions |
+| `AC_PLAYERBOTS_GUILD_REPLIES_RATE` | `0` | `100` | No canned guild replies (dead code in the pinned revision; belt and braces) |
 
 Every `OllamaChat.*` key (about 330) is editable on the admin Settings page (source file `mod_ollama_chat`), except the two secret keys (`OllamaChat.ApiKey`, `OllamaChat.ApiKeyHeader`) and the three keys that decide where the key is sent (`OllamaChat.Url`, `OllamaChat.Provider`, `OllamaChat.VerifyCertificates`: shown read-only with "changes where the API key is sent; edit docker-compose.override.yml by hand", and Apply refuses them server-side). Change those three only by hand in `docker-compose.override.yml`, then recreate the world server.
 
