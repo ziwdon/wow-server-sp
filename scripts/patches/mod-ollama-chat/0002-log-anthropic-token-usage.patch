@@ -1,0 +1,53 @@
+diff --git a/src/mod-ollama-chat_api.cpp b/src/mod-ollama-chat_api.cpp
+index c65500b..e8c91c6 100644
+--- a/src/mod-ollama-chat_api.cpp
++++ b/src/mod-ollama-chat_api.cpp
+@@ -531,6 +531,34 @@ namespace
+         outThinking = thinking.str();
+     }
+ 
++    // One line per billed Anthropic response, for the admin's monthly cost estimate
++    // (local patch, wow-server-sp). Every 2xx answer is billed, also one whose content
++    // later fails to parse, so the caller logs it before ParseAnthropicBody. Returns an
++    // empty string when the body is not JSON or carries no usage object. Only
++    // non-negative integers are read; anything else counts as 0.
++    std::string FormatAnthropicUsageLine(const std::string& model, const std::string& body)
++    {
++        const nlohmann::json parsed = nlohmann::json::parse(body, nullptr, false);
++        if (parsed.is_discarded() || !parsed.is_object())
++            return {};
++
++        const auto usageIt = parsed.find("usage");
++        if (usageIt == parsed.end() || !usageIt->is_object())
++            return {};
++
++        auto tokens = [&](const char* field) -> uint64_t
++        {
++            const auto it = usageIt->find(field);
++            if (it == usageIt->end() || !it->is_number_unsigned())
++                return 0;
++            return it->get<uint64_t>();
++        };
++
++        return fmt::format("[Ollama Chat] Usage (model {}): input {}, output {}, cache write {}, cache read {}.",
++                           model, tokens("input_tokens"), tokens("output_tokens"),
++                           tokens("cache_creation_input_tokens"), tokens("cache_read_input_tokens"));
++    }
++
+     OllamaApiResult PerformOnce(const OllamaEndpointSettings& cfg,
+                                 const std::string& prompt,
+                                 const OllamaThinkRequest& think,
+@@ -569,6 +597,13 @@ namespace
+             return result;
+         }
+ 
++        if (cfg.provider == OllamaProvider::Anthropic)
++        {
++            const std::string usage = FormatAnthropicUsageLine(cfg.model, http.body);
++            if (!usage.empty())
++                LOG_INFO("module.ollamachat", "{}", usage);
++        }
++
+         std::string parseError;
+         switch (cfg.provider)
+         {
