@@ -1,0 +1,77 @@
+diff --git a/src/mod-ollama-chat_api.cpp b/src/mod-ollama-chat_api.cpp
+index b5288d8..827d35a 100644
+--- a/src/mod-ollama-chat_api.cpp
++++ b/src/mod-ollama-chat_api.cpp
+@@ -38,6 +38,18 @@ namespace
+     std::atomic<bool> g_authFailureLogged{ false };
+     std::atomic<bool> g_rateLimitLogged{ false };
+ 
++    // Anthropic: ThinkMode = off is sent as thinking {type: "disabled"},
++    // because current Claude models (e.g. Haiku 5.5) think by default when the
++    // field is absent. Some models refuse to turn thinking off and answer 400;
++    // that is learned once per session and the field is left out from then on.
++    std::atomic<bool> g_thinkingDisableRejected{ false };
++    std::atomic<bool> g_thinkingDisableLogged{ false };
++
++    bool AnthropicThinkModeOff()
++    {
++        return static_cast<OllamaThinkPolicy>(g_ThinkModePolicy) == OllamaThinkPolicy::Off;
++    }
++
+     // 429 is the universal "slow down"; 503 is a busy upstream; 529 is
+     // Anthropic's "overloaded". All are worth one short wait and a retry.
+     bool IsRateLimited(int status)
+@@ -270,10 +282,20 @@ namespace
+ 
+         if (think.wanted)
+         {
+-            request["thinking"] = { { "type", "enabled" }, { "budget_tokens", budget } };
++            // Current Claude models take adaptive thinking only and reject a
++            // fixed budget ({type: "enabled", budget_tokens}) with HTTP 400. The
++            // budget still widens max_tokens above, so the answer keeps room.
++            // A model that cannot think at all is handled by the self-heal in
++            // OllamaApi_Generate (IsThinkRejection).
++            request["thinking"] = { { "type", "adaptive" } };
+         }
+         else
+         {
++            // ThinkMode = off: say so explicitly; an absent field means "think"
++            // on current models, which spends the reply's max_tokens on hidden
++            // reasoning. ThinkMode = auto keeps the model's own default.
++            if (AnthropicThinkModeOff() && !g_thinkingDisableRejected.load())
++                request["thinking"] = { { "type", "disabled" } };
+             request["temperature"] = cfg.temperature;
+             if (cfg.topK >= 0)
+                 request["top_k"] = cfg.topK;
+@@ -582,6 +604,8 @@ void OllamaConfig_Publish()
+     g_samplingLogged.store(false);
+     g_authFailureLogged.store(false);
+     g_rateLimitLogged.store(false);
++    g_thinkingDisableRejected.store(false);
++    g_thinkingDisableLogged.store(false);
+ 
+     std::lock_guard<std::mutex> lock(g_settingsMutex);
+     g_settings = std::move(next);
+@@ -744,6 +768,22 @@ OllamaApiResult QueryOllama(const std::string& prompt, OllamaRequestKind kind)
+             }
+         }
+ 
++        // Anthropic refused thinking {type: "disabled"} (a model whose thinking
++        // cannot be turned off). Leave the field out for the rest of this
++        // session and answer this request anyway.
++        if (!r.ok && cfg.provider == OllamaProvider::Anthropic && r.status == 400 &&
++            !req.wanted && AnthropicThinkModeOff() && !g_thinkingDisableRejected.load() &&
++            ToLower(r.error).find("thinking") != std::string::npos)
++        {
++            g_thinkingDisableRejected.store(true);
++            if (!g_thinkingDisableLogged.exchange(true))
++                LOG_INFO("module.ollamachat",
++                         "[Ollama Chat] Model '{}' does not allow thinking to be turned off; "
++                         "sending requests without the thinking field for the rest of this "
++                         "session (ThinkMode = off has no effect on this model).", cfg.model);
++            r = PerformOnce(cfg, prompt, req, budget);
++        }
++
+         // Ollama would not take a string reasoning level. Drop to the boolean
+         // form, remember it for this model, and answer rather than lose this
+         // request.

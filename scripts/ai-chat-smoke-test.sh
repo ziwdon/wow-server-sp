@@ -5,24 +5,33 @@ set -euo pipefail
 # ai-chat-smoke-test.sh
 # ----------------------------------------------------------------------------
 # Owner-run, BILLED check of the AI chat key and model before AI chat is
-# switched on. Sends N requests (default 10, ~$0.05 in total) to the Anthropic
-# Messages API with the exact body shape mod-ollama-chat sends for provider
-# "anthropic" (model, max_tokens 1024, one user message, stream false,
-# temperature 1.0, no top_k, no thinking), using two prompts built from the
-# module's default ChatPromptTemplate and RandomChatterPromptTemplate.
+# switched on. Sends N requests (default 10, well under $0.01 in total) to the
+# Anthropic Messages API with the exact body shape mod-ollama-chat (with this
+# repo's patch scripts/patches/mod-ollama-chat/0001-*) sends for provider
+# "anthropic" under the chosen OllamaChat.ThinkMode (model, one user message,
+# stream false), using two prompts built from the module's default
+# ChatPromptTemplate and RandomChatterPromptTemplate:
+#   off  (this server's setting): max_tokens 1024, temperature 1.0,
+#        thinking {type: "disabled"}
+#   auto: max_tokens 1024, temperature 1.0, no thinking field (the model's own
+#        default; Claude Haiku 5.5 then thinks)
+#   on:  max_tokens 1024 + max(1024, ReasoningTokenReserve 512) = 2048,
+#        thinking {type: "adaptive"}, no temperature
 #
 # It prints, per request, only: HTTP status, input/output tokens, visible reply
 # length and whether the reply was empty. Then a summary: how many replies
 # were empty and how much of the output went to thinking (output tokens not
 # accounted for by the visible text, estimated at ~4 characters per token).
-# The design (spec section 6.6) adds a local "thinking disabled" patch only
-# if thinking is over ~50 % of output tokens or any reply is empty.
+# The first run (2026-12-20, auto shape, before the patch) measured a 94 %
+# thinking share, which is why ThinkMode = off is now sent explicitly.
 #
 # The key is read from the key file by Python (never `source`d, never on a
 # command line, never printed). Nothing touches the AzerothCore stack.
 #
 # Usage:
-#   ai-chat-smoke-test.sh [--key-file FILE] [--model ID] [--count N] [--yes]
+#   ai-chat-smoke-test.sh [--key-file FILE] [--model ID] [--count N]
+#                         [--think-mode off|auto|on] [--yes]
+#   Default think mode: off.
 #   Default key file: /opt/stacks/azerothcore/secrets/ollama-chat.env
 #   (line: AC_OLLAMA_CHAT_API_KEY=<key>). --yes skips the cost prompt.
 # Exit: 0 all requests answered with text, 1 any failure/empty reply, 2 usage.
@@ -31,6 +40,7 @@ set -euo pipefail
 KEY_FILE="/opt/stacks/azerothcore/secrets/ollama-chat.env"
 MODEL="claude-haiku-5-5"
 COUNT=10
+THINK_MODE=off
 YES=false
 
 while [ $# -gt 0 ]; do
@@ -38,6 +48,7 @@ while [ $# -gt 0 ]; do
         --key-file) KEY_FILE="${2:?}"; shift 2 ;;
         --model) MODEL="${2:?}"; shift 2 ;;
         --count) COUNT="${2:?}"; shift 2 ;;
+        --think-mode) THINK_MODE="${2:?}"; shift 2 ;;
         --yes) YES=true; shift ;;
         -h|--help) sed -n '/^# Usage:/,/^# Exit:/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -45,21 +56,22 @@ while [ $# -gt 0 ]; do
 done
 case "$COUNT" in ''|*[!0-9]*) echo "ERROR: --count must be a number" >&2; exit 2 ;; esac
 if [ "$COUNT" -lt 1 ] || [ "$COUNT" -gt 50 ]; then echo "ERROR: --count must be 1-50" >&2; exit 2; fi
+case "$THINK_MODE" in off|auto|on) ;; *) echo "ERROR: --think-mode must be off, auto or on" >&2; exit 2 ;; esac
 [ -r "$KEY_FILE" ] || { echo "ERROR: key file not readable: $KEY_FILE" >&2; exit 2; }
 
 if [ "$YES" != true ]; then
-    echo "This sends $COUNT billed requests to the Anthropic API (model $MODEL, under \$0.10)."
+    echo "This sends $COUNT billed requests to the Anthropic API (model $MODEL, think mode $THINK_MODE, under \$0.10)."
     read -r -p "Type yes to continue: " answer
     [ "$answer" = yes ] || { echo "Cancelled."; exit 2; }
 fi
 
-python3 -I - "$KEY_FILE" "$MODEL" "$COUNT" <<'PY'
+python3 -I - "$KEY_FILE" "$MODEL" "$COUNT" "$THINK_MODE" <<'PY'
 import json
 import sys
 import urllib.error
 import urllib.request
 
-key_file, model, count = sys.argv[1], sys.argv[2], int(sys.argv[3])
+key_file, model, count, think_mode = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 key = ""
 for line in open(key_file, encoding="utf-8"):
     line = line.strip()
@@ -85,10 +97,16 @@ failures = empty = 0
 out_total = visible_tokens = 0
 for i in range(count):
     label, prompt = PROMPTS[i % len(PROMPTS)]
-    body = json.dumps({
-        "model": model, "max_tokens": 1024, "stream": False, "temperature": 1.0,
-        "messages": [{"role": "user", "content": prompt}],
-    }).encode()
+    request = {"model": model, "max_tokens": 1024, "stream": False,
+               "messages": [{"role": "user", "content": prompt}]}
+    if think_mode == "on":
+        request["max_tokens"] = 1024 + max(1024, 512)
+        request["thinking"] = {"type": "adaptive"}
+    else:
+        if think_mode == "off":
+            request["thinking"] = {"type": "disabled"}
+        request["temperature"] = 1.0
+    body = json.dumps(request).encode()
     req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=body, method="POST", headers={
         "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": key})
     try:
@@ -97,7 +115,8 @@ for i in range(count):
     except urllib.error.HTTPError as e:
         failures += 1
         try:
-            msg = json.loads(e.read()).get("error", {}).get("type", "")
+            err = json.loads(e.read()).get("error", {})
+            msg = f"{err.get('type', '')}: {str(err.get('message', ''))[:160]}"
         except Exception:
             msg = ""
         print(f"{i + 1:2d} {label:15s} HTTP {e.code} {msg}")

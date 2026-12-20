@@ -39,7 +39,7 @@ In the installer's `docker-compose.override.yml` heredoc (and, for a live server
 | `AC_OLLAMA_CHAT_URL` | `https://api.anthropic.com/v1/messages` | local Ollama | Endpoint |
 | `AC_OLLAMA_CHAT_MODEL` | `claude-haiku-5-5` | `llama3.2:1b` | Model |
 | `AC_OLLAMA_CHAT_TEMPERATURE` | `1.0` | `0.8` | Haiku 5.5 rejects any other value: **every request would fail with HTTP 400** |
-| `AC_OLLAMA_CHAT_THINK_MODE` | `off` | `auto` | `auto` sends a thinking budget the model rejects. `off` only stops the module asking: Haiku still thinks at its default (medium) effort, billed as output tokens |
+| `AC_OLLAMA_CHAT_THINK_MODE` | `off` | `auto` | With this repo's patch (`scripts/patches/mod-ollama-chat/0001-anthropic-thinking-follows-think-mode.patch`) `off` sends `thinking: {type: "disabled"}`: no hidden reasoning, so the whole 1024-token reply budget is the answer. `auto` sends no thinking field, so Claude Haiku 5.5 thinks by its own default (94 % of output tokens in the 2026-12-20 smoke test, with a risk of empty replies). `on` asks for adaptive thinking and widens the reply budget to 2048. Editable in Settings; Apply recreates the world server |
 | `AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_CHANNEL` | `0` | `60` | No replies in General/Trade |
 | `AC_OLLAMA_CHAT_PLAYER_REPLY_CHANCE_GUILD` | `0` | `70` | No replies in guild chat |
 | `AC_OLLAMA_CHAT_MAX_CONCURRENT_QUERIES` | `2` | `0` (unlimited) | No bursts |
@@ -85,7 +85,7 @@ Every `OllamaChat.*` key (about 330) is editable on the admin Settings page (sou
 ## Smoke Test (owner-run, billed)
 
 ```bash
-./scripts/ai-chat-smoke-test.sh [--key-file FILE] [--model ID] [--count N] [--yes]
+./scripts/ai-chat-smoke-test.sh [--key-file FILE] [--model ID] [--count N] [--think-mode off|auto|on] [--yes]
 # default key file /opt/stacks/azerothcore/secrets/ollama-chat.env, model claude-haiku-5-5, 10 requests (1–50)
 ```
 
@@ -113,7 +113,7 @@ Read-only card next to the others on the dashboard (refreshes every 60 s). It re
 
 The reason may carry an HTTP status, e.g. `(key rejected, HTTP 401)`. Counts reset at every world-server start (the card ignores `Server.log` until the new boot has written it, so the previous session's failures are not shown again; it says `Status unknown` for those few seconds). Times are when the admin first saw the line (`Server.log` has no timestamps here); after an admin restart the card adds `Times approximate since admin restart <HH:MM UTC>`. The card shows `Check spend at console.anthropic.com` as a reminder; the admin never calls the Anthropic API. Raw log lines are never shown (a provider message is untrusted text): only the reason, count and status.
 
-A reply that comes back empty (all thinking, no `[Ollama Chat]` line) cannot be counted: the bot just stays silent. The smoke test is how that is caught.
+A reply that comes back empty (all thinking, no `[Ollama Chat]` line) cannot be counted: the bot just stays silent. With `ThinkMode = off` (shipped) Claude does not think, so this should not happen; under `auto`/`on` the smoke test (`--think-mode auto|on`) is how it is caught.
 
 ### Failure reasons and what to do
 
@@ -122,10 +122,10 @@ A reply that comes back empty (all thinking, no `[Ollama Chat]` line) cannot be 
 | `key rejected` | HTTP 401/403, or the module's `The provider rejected the credentials` line | The key is wrong, revoked or disabled. Create a new key in the Console, write it to the key file (check there is no stray quote or space), Restart |
 | `spend limit or rate limit` | HTTP 402, HTTP 429, or a 400 whose message names a usage limit or the credit balance: the Console monthly spend limit is reached, credits ran out, or Anthropic's rate limit (the module retries a 429 twice, up to 15 s) | Check Usage/Limits in the Console. Raise the limit or wait for the next month; if it is the rate limit, lower `RateLimit.GlobalPerMinute` / turn ambient chatter off |
 | `Anthropic unavailable` | HTTP 5xx (529 = overloaded) | Nothing to fix locally; wait (status.anthropic.com). Turns amber after 15 min without new failures |
-| `request rejected` | Any other 4xx: usually a setting (Temperature not `1.0`, wrong model id or URL, a `ThinkMode` other than `off`) | Compare the `OllamaChat.*` values in Settings with "Settings this server ships"; check billing/credits in the Console; the smoke test shows the status for the shipped shape |
+| `request rejected` | Any other 4xx: usually a setting (Temperature not `1.0`, wrong model id or URL; a model that cannot think under `ThinkMode = on` is retried without thinking) | Compare the `OllamaChat.*` values in Settings with "Settings this server ships"; check billing/credits in the Console; the smoke test shows the status for the shipped shape |
 | `no HTTPS support in this build` | The world server was compiled without OpenSSL, so no `https://` request can be made | Not fixable in Settings. The upgrade's `stage` refuses such a build; rebuild the world server with OpenSSL (`libssl-dev` in the build) and report it |
 | `network error` | Connection, DNS, TLS or timeout errors, and the module's worker/delivery exceptions | Check the server's internet access (`curl -sI https://api.anthropic.com` from the host), DNS and firewall. Short blips recover by themselves |
-| `no answer (all thinking)` | The model spent the whole reply on thinking and returned no text | Occasional: harmless. Frequent: run the smoke test and report the thinking share (the fix is the thinking-off patch) |
+| `no answer (all thinking)` | The model spent the whole reply on thinking and returned no text | Occasional: harmless. Frequent: check that `OllamaChat.ThinkMode` is `off` in Settings (the shipped value); `auto`/`on` let Claude think |
 | `other` | A failure line the classifier does not know | Read the `[Ollama Chat]` lines in `Server.log` (below) |
 
 ## Verifier Check 28 (INFO only)
