@@ -708,13 +708,16 @@ def _planted_log(root: Path) -> None:
         ("unknown", ("UNKNOWN", "Server.log not found")),
     ],
 )
-def test_card_route_states_never_show_the_key_or_a_provider_message(tmp_path, card_client, caplog, case, expected):
+def test_card_route_states_never_show_the_key_or_a_provider_message(tmp_path, card_client, caplog, monkeypatch, case, expected):
     caplog.set_level(logging.DEBUG)
     root = _ac_root(tmp_path, installed=case != "not_installed", key=case != "key_missing")
     _planted_log(root)
     env = list(ENV_WITH_SECRET)
     status = "running"
     clock = Clock()
+    # The route's card_view compares the update time with utcnow(): keep it on the monitor's
+    # clock, or the expected "Updated HH:MM UTC" gains a date once the wall clock leaves T0's day.
+    monkeypatch.setattr(acs, "utcnow", clock)
     if case == "off":
         env = [f"AC_OLLAMA_CHAT_API_KEY={SECRET}", "AC_OLLAMA_CHAT_ENABLE=0"]
     elif case == "not_running":
