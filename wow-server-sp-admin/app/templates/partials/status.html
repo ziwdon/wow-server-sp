@@ -1,10 +1,42 @@
-<div class="stat-card">
+<div class="stat-card realm-anchor">
+  {% if realm %}
+  <div class="realm-head">
+    <div class="stat-label">Server Status</div>
+    <button type="button" class="realm-chip" aria-expanded="false" aria-controls="realm-pop"
+            title="Realmlist: how players connect">{{ realm.remote }}</button>
+  </div>
+  {% else %}
   <div class="stat-label">Server Status</div>
+  {% endif %}
   <div class="stat-value status-{{ status_tone }}">{{ status_label }}</div>
   {% if started_at_human != "—" %}
   <div class="stat-sub">Started: {{ started_at_human }}</div>
   {% endif %}
   {% if exit_code is not none and status != "running" %}
   <div class="stat-sub">Last exit: {{ exit_code }}</div>
+  {% endif %}
+  {% if realm %}
+  <div class="realm-pop" id="realm-pop" role="dialog" aria-labelledby="realm-pop-title" hidden>
+    <div class="realm-pop-head">
+      <h3 id="realm-pop-title">Realmlist</h3>
+      <button type="button" class="realm-pop-close" aria-label="Close">✕</button>
+    </div>
+    <div class="realm-addr">
+      <div class="realm-who"><b>Away from home</b>needs Tailscale on</div>
+      <code class="realm-line">set realmlist {{ realm.remote }}</code>
+      <button type="button" class="btn btn-gold realm-copy">Copy</button>
+      {% if realm.lan %}
+      <div class="realm-who"><b>At home</b>same network</div>
+      <code class="realm-line">set realmlist {{ realm.lan }}</code>
+      <button type="button" class="btn btn-gold realm-copy">Copy</button>
+      {% endif %}
+    </div>
+    <ol class="realm-steps">
+      <li>Close WoW.</li>
+      <li>Open <code>Data\enUS\realmlist.wtf</code> (or <code>enGB</code>, <code>deDE</code>…) with Notepad.</li>
+      <li>Replace its contents with the line above, save.</li>
+      <li>Start <code>Wow.exe</code> and log in.</li>
+    </ol>
+  </div>
   {% endif %}
 </div>

@@ -150,6 +150,46 @@ main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .ai-chat-line-red   { color: var(--red); }
 .ai-chat-line-amber { color: var(--gold-bright); }
 
+/* Realmlist chip on the Server Status card + its popover (opens below the card). */
+.realm-anchor { position: relative; }
+.realm-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.25rem 0.4rem; margin-bottom: 0.35rem; }
+.realm-head .stat-label { margin-bottom: 0; }
+.realm-chip {
+  font-family: 'Consolas', 'Menlo', monospace; font-size: 0.7rem; color: var(--gold-bright);
+  background: #2a2010; border: 1px solid #5a4418; border-radius: 3px;
+  padding: 0.08rem 0.4rem; cursor: pointer; white-space: nowrap;
+}
+.realm-chip::before { content: "\21C4  "; color: var(--gold); }
+.realm-chip:hover, .realm-chip[aria-expanded="true"] { border-color: var(--gold); }
+.realm-pop {
+  position: absolute; top: calc(100% + 8px); left: 0; z-index: 50;
+  width: 440px; max-width: calc(100vw - 2rem);
+  background: #1a1510; border: 1px solid var(--gold); border-radius: 6px;
+  padding: 1rem 1.1rem; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.7);
+  display: flex; flex-direction: column; gap: 0.7rem;
+}
+.realm-pop[hidden] { display: none; }
+.realm-pop::before {
+  content: ""; position: absolute; top: -7px; left: 2rem; width: 12px; height: 12px;
+  background: #1a1510; border-left: 1px solid var(--gold); border-top: 1px solid var(--gold);
+  transform: rotate(45deg);
+}
+.realm-pop-head { display: flex; justify-content: space-between; align-items: center; }
+.realm-pop-head h3 { margin: 0; font-size: 0.95rem; color: var(--gold-bright); }
+.realm-pop-close { background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 0.9rem; }
+.realm-pop-close:hover { color: var(--text); }
+.realm-addr { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 0.35rem 0.6rem; font-size: 0.8rem; }
+.realm-who { color: var(--text-muted); }
+.realm-who b { display: block; color: var(--text); font-weight: 600; font-size: 0.82rem; }
+.realm-line {
+  font-family: 'Consolas', 'Menlo', monospace; font-size: 0.8rem; color: var(--gold-bright);
+  background: var(--log-bg); border: 1px solid var(--border); border-radius: 3px;
+  padding: 0.25rem 0.5rem; white-space: nowrap; user-select: all;
+}
+.btn.realm-copy { font-size: 0.72rem; padding: 0.2rem 0.6rem; }
+.realm-steps { margin: 0; padding-left: 1.2rem; font-size: 0.82rem; line-height: 1.6; color: var(--text); }
+.realm-steps code { font-family: 'Consolas', 'Menlo', monospace; color: var(--text-warm); font-size: 0.78rem; }
+
 /* ── Action bar ── */
 .action-bar { display: flex; align-items: center; gap: 0.5rem; flex-shrink: 0; }
 .action-divider { width: 1px; height: 22px; background: var(--border); margin: 0 0.2rem; }
@@ -837,6 +877,12 @@ pre.logview {
     text-align: left;
   }
   .mobile-back-btn:hover { color: var(--gold-bright); }
+
+  /* Realmlist popover: label above its line on narrow screens */
+  .realm-addr { grid-template-columns: 1fr auto; }
+  .realm-who { grid-column: 1 / -1; }
+  .realm-who b { display: inline; margin-right: 0.35rem; }
+  .realm-line { overflow: hidden; text-overflow: ellipsis; }
 
   /* Apply dialog: full width on mobile */
   #apply-dialog { min-width: unset; width: calc(100vw - 2rem); }
