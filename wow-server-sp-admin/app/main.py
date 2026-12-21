@@ -47,6 +47,7 @@ from app.services import presence as presence_svc
 from app.services import server_display
 from app.services import progression as progression_svc
 from app.services import raid_unlock as raid_unlock_svc
+from app.services.realmlist import cache as realm_addresses
 from app.services import wow_reference as wow_ref
 from app.services.cloud_vault import UNLOCK_FAILED_MESSAGE
 from app.services.config_index import validate_value
@@ -296,6 +297,11 @@ async def api_keys() -> list[dict]:
 async def api_status(request: Request) -> HTMLResponse:
     info = await asyncio.to_thread(docker_client.inspect_worldserver)
     status_label, status_tone = server_display.status_display(info.status, info.exit_code)
+    # The nav pill (base.html) polls this route on every page and reads only the
+    # status value; the realmlist chip is for the dashboard card.
+    realm = None
+    if request.headers.get("HX-Trigger") != "nav-status-pill":
+        realm = await asyncio.to_thread(realm_addresses.get, db_credentials())
     return templates.TemplateResponse(
         request,
         "partials/status.html",
@@ -305,6 +311,7 @@ async def api_status(request: Request) -> HTMLResponse:
             "status_tone": status_tone,
             "started_at_human": _format_started_at(info.started_at),
             "exit_code": info.exit_code,
+            "realm": realm,
         },
     )
 

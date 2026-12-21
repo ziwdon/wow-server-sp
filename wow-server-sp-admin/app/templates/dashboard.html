@@ -195,5 +195,62 @@ document.addEventListener('htmx:sseMessage', function(e) {
     });
   }
 });
+
+// Realmlist chip (Server Status card). The card is re-rendered every 10 s and
+// after every action; the popover is part of it, so its open state is kept
+// here and re-applied to the fresh card after each swap (the status value
+// keeps updating while the popover is open).
+var _realmOpen = false;
+function realmPop() { return document.getElementById('realm-pop'); }
+function applyRealmPop() {
+  var pop = realmPop();
+  if (!pop) { _realmOpen = false; return; }
+  pop.hidden = !_realmOpen;
+  var chip = document.querySelector('.realm-chip');
+  if (chip) chip.setAttribute('aria-expanded', _realmOpen ? 'true' : 'false');
+}
+function setRealmPop(open) { _realmOpen = open; applyRealmPop(); }
+document.addEventListener('htmx:afterSwap', function(e) {
+  if (e.detail.target && e.detail.target.id === 'status' && _realmOpen) applyRealmPop();
+});
+function copyRealmLine(button) {
+  var code = button.previousElementSibling;
+  var text = code ? code.textContent.trim() : '';
+  function done(ok) {
+    button.textContent = ok ? 'Copied' : 'Select + Ctrl+C';
+    setTimeout(function() { button.textContent = 'Copy'; }, 1500);
+  }
+  // The admin is plain HTTP on the Tailscale/LAN IP, where navigator.clipboard
+  // does not exist; fall back to selecting the line and execCommand('copy').
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(function() { done(true); }, function() { done(false); });
+    return;
+  }
+  var range = document.createRange();
+  range.selectNodeContents(code);
+  var sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+  var ok = false;
+  try { ok = document.execCommand('copy'); } catch (_) {}
+  done(ok);
+}
+document.addEventListener('click', function(e) {
+  var pop = realmPop();
+  if (!pop) return;
+  if (e.target.closest('.realm-chip')) { setRealmPop(pop.hidden); return; }
+  if (e.target.closest('.realm-pop-close')) { setRealmPop(false); return; }
+  var copy = e.target.closest('.realm-copy');
+  if (copy) { copyRealmLine(copy); return; }
+  if (!pop.hidden && !e.target.closest('#realm-pop')) setRealmPop(false);
+});
+document.addEventListener('keydown', function(e) {
+  var pop = realmPop();
+  if (e.key === 'Escape' && pop && !pop.hidden) {
+    setRealmPop(false);
+    var chip = document.querySelector('.realm-chip');
+    if (chip) chip.focus();
+  }
+});
 </script>
 {% endblock %}

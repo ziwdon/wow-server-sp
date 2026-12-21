@@ -40,7 +40,8 @@ def test_status_display_labels_each_container_state(status, exit_code, expected)
 
 
 def _status_body(info):
-    with patch("app.main.docker_client.inspect_worldserver", return_value=info):
+    with patch("app.main.docker_client.inspect_worldserver", return_value=info), \
+         patch("app.main.realm_addresses.get", return_value=None):
         resp = TestClient(app).get("/api/status")
     assert resp.status_code == 200
     return resp.text
